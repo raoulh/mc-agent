@@ -34,12 +34,20 @@ type memNode struct {
 	// hold, when set, blocks SetDataNode until it is closed, like a prompt
 	// on the device.
 	hold chan struct{}
+	// getHold does the same for GetDataNode, once the read is counted.
+	getHold chan struct{}
 }
 
 func (m *memNode) GetDataNode(context.Context, string) (string, bool, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.gets++
+	hold := m.getHold
+	m.mu.Unlock()
+	if hold != nil {
+		<-hold
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.data, m.found, m.getErr
 }
 

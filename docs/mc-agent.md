@@ -236,7 +236,9 @@ ssh-add -L                    # public keys
   (`-d/--duration`) or when the agent restarts. To delete from the device, use
   `mc-agent delete`.
 - `ssh-add -t` (lifetime) and `-c` (confirm) are refused. Use `-d/--duration`
-  for the memory lifetime.
+  for the memory lifetime. The one exception is the lifetime `ssh-add` attaches
+  by itself to a certificate with a limited validity: it is accepted when it
+  ends no earlier than the certificate, which is stored like any other key.
 - When the device cannot tell whether it already holds keys (see
   [First key and data safety](#first-key-and-data-safety)), `ssh-add` is refused
   and nothing is written. Store the first key with `mc-agent add --init`.
