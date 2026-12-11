@@ -105,9 +105,16 @@ func socketDir(t *testing.T) string {
 // startAgent runs mc-agent on its own socket, talking to srv.
 func startAgent(t *testing.T, srv *mctest.Server) (sock string, stderr *lockedBuffer) {
 	t.Helper()
+	return startAgentWith(t, srv)
+}
+
+// startAgentWith is startAgent with more global options (-d 1s...).
+func startAgentWith(t *testing.T, srv *mctest.Server, opts ...string) (sock string, stderr *lockedBuffer) {
+	t.Helper()
 	sock = filepath.Join(socketDir(t), "agent.sock")
 	stderr = &lockedBuffer{}
-	cmd := exec.Command(binPath, "-m", srv.URL(), "--address="+sock, "--no-fork")
+	args := append([]string{"-m", srv.URL(), "--address=" + sock, "--no-fork"}, opts...)
+	cmd := exec.Command(binPath, args...)
 	cmd.Stderr = stderr
 	start(t, cmd)
 	waitFor(t, "the agent socket", func() bool {
@@ -206,10 +213,25 @@ func TestE2EPostQuantumKey(t *testing.T) {
 // sshLogin authenticates to a throw-away sshd running as the current user.
 func sshLogin(t *testing.T, dir, sock, pubOnly string, pubData []byte) {
 	t.Helper()
+	log, ok := sshdLogin(t, dir, sock, pubOnly, pubData, "")
+	if !ok {
+		return
+	}
+	pub, _, _, _, _ := ssh.ParseAuthorizedKey(pubData)
+	if !strings.Contains(log, "Accepted publickey") || !strings.Contains(log, ssh.FingerprintSHA256(pub)) {
+		t.Errorf("sshd did not accept the post-quantum key:\n%s", log)
+	}
+}
+
+// sshdLogin starts an sshd with extraConf added to its configuration and
+// logs in with the key of the agent that pubOnly designates. It returns the
+// sshd log, and false when this machine has no sshd.
+func sshdLogin(t *testing.T, dir, sock, pubOnly string, authorized []byte, extraConf string, sshOpts ...string) (string, bool) {
+	t.Helper()
 	sshd := "/usr/sbin/sshd"
 	if _, err := os.Stat(sshd); err != nil {
 		t.Log("no sshd: login not tested")
-		return
+		return "", false
 	}
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -218,16 +240,21 @@ func sshLogin(t *testing.T, dir, sock, pubOnly string, pubData []byte) {
 	port := l.Addr().(*net.TCPAddr).Port
 	_ = l.Close()
 
+	// Several logins may share dir: each sshd gets its own files.
+	dir, err = os.MkdirTemp(dir, "sshd")
+	if err != nil {
+		t.Fatal(err)
+	}
 	hostKey := filepath.Join(dir, "hostkey")
 	env := e2eEnv(sock)
 	sshTool(t, env, "", "ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", hostKey)
 	authKeys := filepath.Join(dir, "authorized_keys")
-	if err := os.WriteFile(authKeys, pubData, 0o600); err != nil {
+	if err := os.WriteFile(authKeys, authorized, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	config := filepath.Join(dir, "sshd_config")
-	conf := fmt.Sprintf("Port %d\nListenAddress 127.0.0.1\nHostKey %s\nPidFile %s\nAuthorizedKeysFile %s\nStrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n",
-		port, hostKey, filepath.Join(dir, "sshd.pid"), authKeys)
+	conf := fmt.Sprintf("Port %d\nListenAddress 127.0.0.1\nHostKey %s\nPidFile %s\nAuthorizedKeysFile %s\nStrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n%s",
+		port, hostKey, filepath.Join(dir, "sshd.pid"), authKeys, extraConf)
 	if err := os.WriteFile(config, []byte(conf), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -243,18 +270,16 @@ func sshLogin(t *testing.T, dir, sock, pubOnly string, pubData []byte) {
 		return err == nil
 	})
 
-	login := exec.Command("ssh", "-F", "/dev/null", "-o", "IdentityAgent="+sock,
+	args := append([]string{"-F", "/dev/null", "-o", "IdentityAgent=" + sock,
 		"-o", "IdentitiesOnly=yes", "-i", pubOnly, "-o", "BatchMode=yes",
-		"-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-		"-p", strconv.Itoa(port), "127.0.0.1", "true")
+		"-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"}, sshOpts...)
+	args = append(args, "-p", strconv.Itoa(port), "127.0.0.1", "true")
+	login := exec.Command("ssh", args...)
 	login.Env = env
 	if out, err := login.CombinedOutput(); err != nil {
 		t.Fatalf("ssh login with the agent: %v\n%s\nsshd:\n%s", err, out, sshdLog.String())
 	}
-	pub, _, _, _, _ := ssh.ParseAuthorizedKey(pubData)
-	if log := sshdLog.String(); !strings.Contains(log, "Accepted publickey") || !strings.Contains(log, ssh.FingerprintSHA256(pub)) {
-		t.Errorf("sshd did not accept the post-quantum key:\n%s", log)
-	}
+	return sshdLog.String(), true
 }
 
 // A Mini cannot prove its node is missing: ssh-add must not risk erasing

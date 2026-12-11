@@ -2,8 +2,9 @@ name: CI
 
 on:
   push:
-    tags-ignore: ["v*"]
+    branches: [master]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -38,12 +39,13 @@ jobs:
             exit 1
           fi
       - name: go vet
-        run: go vet ./...
+        run: go vet -tags e2e,compat ./...
         env:
           GOOS: ${{ matrix.goos }}
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.16.0
+          args: --build-tags e2e,compat
         env:
           GOOS: ${{ matrix.goos }}
 
@@ -83,7 +85,76 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      # The ssh-add test skips when the system OpenSSH is absent: make that a failure.
+      - name: Windows OpenSSH is installed
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "$env:SystemRoot\System32\OpenSSH\ssh-add.exe")) { throw "ssh-add.exe is missing" }
       - run: go test -count=1 ${{ matrix.race }} ./...
+
+  # Real ssh-add / ssh-keygen / sshd against the agent and a fake Moolticute.
+  e2e:
+    name: e2e (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: make e2e
+
+  # Only a recent OpenSSH can load the post-quantum key: Ubuntu's is too old and
+  # the test would skip, so run it on Fedora and refuse a skip.
+  e2e-pq:
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    steps:
+      - name: Install Go and OpenSSH
+        run: |
+          dnf install -y golang git make procps-ng openssh-clients openssh-server
+          # sshd refuses a locked account, and the job runs as root.
+          usermod -p '*' root
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: This OpenSSH knows the post-quantum key
+        shell: bash
+        run: |
+          ssh -V
+          ssh -Q key | grep -qx ssh-mldsa44-ed25519 || {
+            echo "::error::fedora:latest ships an OpenSSH without ssh-mldsa44-ed25519"
+            exit 1
+          }
+      - name: e2e
+        shell: bash
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          go test -tags e2e -count=1 -v ./... | tee "$RUNNER_TEMP/e2e.log"
+          grep -q -e '--- PASS: TestE2EPostQuantumKey' "$RUNNER_TEMP/e2e.log" || {
+            echo "::error::TestE2EPostQuantumKey did not run"
+            exit 1
+          }
+
+  # The node format of the pre-rewrite agent must stay readable and writable.
+  compat:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the legacy commit is built from history
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: make compat
 
   cross-build:
     runs-on: ubuntu-latest
@@ -104,11 +175,10 @@ jobs:
           version: "~> v2"
           args: build --snapshot --clean
 
-  # Single required check for branch protection. Add the e2e jobs to `needs`
-  # when they exist.
+  # Single required check for branch protection.
   ci:
     if: always()
-    needs: [lint, vuln, test, cross-build]
+    needs: [lint, vuln, test, e2e, e2e-pq, compat, cross-build]
     runs-on: ubuntu-latest
     steps:
       - name: All required jobs succeeded
