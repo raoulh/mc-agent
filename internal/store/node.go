@@ -17,12 +17,20 @@ const Service = "Moolticute SSH Keys"
 // (MP_MAX_SSH_SIZE, checked on the decoded node_data).
 const MaxNodeSize = 50 * 1024
 
+// maxNodeDataLen leaves room for nodes written by other tools that are
+// somewhat larger than what Moolticute accepts today.
+const maxNodeDataLen = 4 * MaxNodeSize
+
 // McBinKeys is the gob payload of the node: one agent ADD_IDENTITY blob per key.
 // gob writes the type name on the wire, so the name must not change.
 type McBinKeys [][]byte
 
 // DecodeNode decodes a node_data string into its key blobs.
 func DecodeNode(nodeData string) ([][]byte, error) {
+	// The node comes from the device: bound it before base64 and gob allocate for it.
+	if len(nodeData) > maxNodeDataLen {
+		return nil, fmt.Errorf("node data of %d bytes, maximum is %d", len(nodeData), maxNodeDataLen)
+	}
 	raw, err := base64.StdEncoding.DecodeString(nodeData)
 	if err != nil {
 		return nil, fmt.Errorf("decode node base64: %w", err)

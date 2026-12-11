@@ -150,9 +150,9 @@ func parseBlob(typ string, raw []byte) (*agent.AddedKey, error) {
 		if err := ssh.Unmarshal(raw, &k); err != nil {
 			return nil, err
 		}
-		priv := &dsa.PrivateKey{
-			PublicKey: dsa.PublicKey{Parameters: dsa.Parameters{P: k.P, Q: k.Q, G: k.G}, Y: k.Y},
-			X:         k.X,
+		priv, err := newDSA(k.P, k.Q, k.G, k.Y, k.X)
+		if err != nil {
+			return nil, err
 		}
 		return &agent.AddedKey{PrivateKey: priv, Comment: k.Comments}, nil
 	case ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384, ssh.KeyAlgoECDSA521:
@@ -170,7 +170,7 @@ func parseBlob(typ string, raw []byte) (*agent.AddedKey, error) {
 		if err := ssh.Unmarshal(raw, &k); err != nil {
 			return nil, err
 		}
-		priv, err := newEd25519(k.Priv)
+		priv, err := newEd25519(k.Pub, k.Priv)
 		if err != nil {
 			return nil, err
 		}
@@ -196,6 +196,9 @@ func parseBlob(typ string, raw []byte) (*agent.AddedKey, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := checkCert(k.Type, priv, cert); err != nil {
+			return nil, err
+		}
 		return &agent.AddedKey{PrivateKey: priv, Certificate: cert, Comment: k.Comments}, nil
 	case ssh.CertAlgoECDSA256v01, ssh.CertAlgoECDSA384v01, ssh.CertAlgoECDSA521v01:
 		var k ecdsaCertMsg
@@ -218,6 +221,9 @@ func parseBlob(typ string, raw []byte) (*agent.AddedKey, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := checkCert(k.Type, priv, cert); err != nil {
+			return nil, err
+		}
 		return &agent.AddedKey{PrivateKey: priv, Certificate: cert, Comment: k.Comments}, nil
 	case ssh.CertAlgoED25519v01:
 		var k ed25519CertMsg
@@ -228,8 +234,11 @@ func parseBlob(typ string, raw []byte) (*agent.AddedKey, error) {
 		if err != nil {
 			return nil, err
 		}
-		priv, err := newEd25519(k.Priv)
+		priv, err := newEd25519(k.Pub, k.Priv)
 		if err != nil {
+			return nil, err
+		}
+		if err := checkCert(k.Type, priv, cert); err != nil {
 			return nil, err
 		}
 		return &agent.AddedKey{PrivateKey: priv, Certificate: cert, Comment: k.Comments}, nil
@@ -259,14 +268,11 @@ func parseBlob(typ string, raw []byte) (*agent.AddedKey, error) {
 		if err != nil {
 			return nil, err
 		}
-		if cert.Type() != k.Type {
-			return nil, errors.New("certificate type does not match the key type")
-		}
 		priv, err := ssh.NewCompositePrivateKey(cert.Key.Type(), k.Priv)
 		if err != nil {
 			return nil, err
 		}
-		if err := checkCertKey(priv, cert); err != nil {
+		if err := checkCert(k.Type, priv, cert); err != nil {
 			return nil, err
 		}
 		return &agent.AddedKey{PrivateKey: priv, Certificate: cert, Comment: k.Comments}, nil
@@ -285,6 +291,15 @@ func parseCert(b []byte) (*ssh.Certificate, error) {
 		return nil, errors.New("not a certificate")
 	}
 	return cert, nil
+}
+
+// checkCert ties a stored certificate to the blob type and to its private key,
+// so that a blob cannot pair a certificate with someone else's key.
+func checkCert(typ string, priv any, cert *ssh.Certificate) error {
+	if cert.Type() != typ {
+		return errors.New("certificate type does not match the key type")
+	}
+	return checkCertKey(priv, cert)
 }
 
 func checkCertKey(priv any, cert *ssh.Certificate) error {
@@ -315,7 +330,16 @@ func compositePublicKey(k *ssh.CompositePrivateKey) ([]byte, error) {
 	return w.KeyBytes, nil
 }
 
+// maxRSABits and maxDSABits bound the work a crafted blob can cause at load.
+const (
+	maxRSABits = 16384
+	maxDSABits = 3072
+)
+
 func newRSA(n, e, d, p, q *big.Int) (*rsa.PrivateKey, error) {
+	if n.BitLen() > maxRSABits {
+		return nil, fmt.Errorf("RSA modulus of %d bits, maximum is %d", n.BitLen(), maxRSABits)
+	}
 	if e.BitLen() > 30 {
 		return nil, errors.New("RSA public exponent too large")
 	}
@@ -366,11 +390,41 @@ func newECDSA(curveName string, keyBytes []byte, d *big.Int) (*ecdsa.PrivateKey,
 	return priv, nil
 }
 
-func newEd25519(b []byte) (ed25519.PrivateKey, error) {
+// newEd25519 rejects a key whose public half was not derived from its seed:
+// signing with a mismatched half leaks the private scalar.
+func newEd25519(pub, b []byte) (ed25519.PrivateKey, error) {
 	if len(b) != ed25519.PrivateKeySize {
 		return nil, fmt.Errorf("ed25519 private key is %d bytes, want %d", len(b), ed25519.PrivateKeySize)
 	}
+	if !bytes.Equal(ed25519.NewKeyFromSeed(b[:ed25519.SeedSize]), b) {
+		return nil, errors.New("ed25519 public key does not match the private seed")
+	}
+	if !bytes.Equal(pub, b[ed25519.SeedSize:]) {
+		return nil, errors.New("ed25519 public key field does not match the private key")
+	}
 	return ed25519.PrivateKey(b), nil
+}
+
+func newDSA(p, q, g, y, x *big.Int) (*dsa.PrivateKey, error) {
+	one := big.NewInt(1)
+	switch {
+	case p.Sign() <= 0 || p.BitLen() > maxDSABits || p.Bit(0) == 0:
+		return nil, errors.New("invalid DSA modulus")
+	case q.BitLen() != 160 && q.BitLen() != 224 && q.BitLen() != 256:
+		return nil, errors.New("invalid DSA subgroup order")
+	case q.Cmp(p) >= 0 || new(big.Int).Mod(new(big.Int).Sub(p, one), q).Sign() != 0:
+		return nil, errors.New("invalid DSA subgroup order")
+	case g.Cmp(one) <= 0 || g.Cmp(p) >= 0 || new(big.Int).Exp(g, q, p).Cmp(one) != 0:
+		return nil, errors.New("invalid DSA generator")
+	case x.Sign() <= 0 || x.Cmp(q) >= 0:
+		return nil, errors.New("invalid DSA private key")
+	case new(big.Int).Exp(g, x, p).Cmp(y) != 0:
+		return nil, errors.New("DSA public key does not match the private key")
+	}
+	return &dsa.PrivateKey{
+		PublicKey: dsa.PublicKey{Parameters: dsa.Parameters{P: p, Q: q, G: g}, Y: y},
+		X:         x,
+	}, nil
 }
 
 // MarshalKey builds the blob stored on the device for a private key, in the
