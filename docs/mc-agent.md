@@ -1,165 +1,369 @@
 # mc-agent
-## Introduction
-mc-agent is built by [Mooltipass](https://www.themooltipass.com/
-"Mooltipass website") community in order to provide a tool that
-comply to the
-[ssh-agent](https://tools.ietf.org/html/draft-miller-ssh-agent-02#section-1
-"SSH-agent reference") standard from the OpenSSH project.
-mc-agent provide the ability to load and store private key that are used for
-authentication using the [SSH](https://www.openssh.com/specs.html
-"OpenSSH specification") protocol into the Mooltipass thanks to its
-[file-system capability](https://github.com/limpkin/mooltipass/tree/master/source_code/src/NODEMGMT
-"Mooltipass file-system capability"). The "SSH key" must be loaded into the user database
-inside the Mooltipass (see below how) and will be automatically used when
-an SSH client try to authenticate with an SSH server. Note that like any sensitive
-operation, a physical check must be performed on the Mooltipass before the key
-is released to the agent.
-Once the key has move from the Mooltipass to the agent it will be keep in
-the mc-agent memory for a configurable period of time.
-On the Windows platform, mc-agent fully replaces the Putty SSH agent. Thus all Putty compatible tools
-can be used transparently with mc-agent.
 
-### ssh-agent
-ssh-agent is used to store the unencrypted format of key used for authenticating
-against SSH server. That is, one is able to permanently store its key in a "secure
-way" (encrypted on disk, security tokens, Mooltipass), with only need to provided
-material for getting its non-encrypted version one. Basically, the encrypted key
-is loaded into the ssh-agent memory, and the ssh client use the agent to provide
-authentication material to SSH server. Dialog between the ssh-agent and the ssh
-client is made using [UNIX domain
-socket](https://en.wikipedia.org/wiki/Unix_domain_socket "Unix domain socket").
+mc-agent is an SSH agent whose keys live on a Mooltipass. It asks the
+Moolticute daemon for the keys when an SSH client needs them, keeps them in
+memory for a while (15 minutes of inactivity by default, `-d`/`--duration`),
+then forgets them.
 
-In order to benefit from the file storing capability of the Mooltipass, mc-agent
-rely on [Moolticute](https://github.com/mooltipass/moolticute
-"Moolticute source code") as an abstraction to the Mooltipass, thus Moolticute must
-be properly installed and running in order to use mc-agent.
+- On Linux and macOS it listens on a unix socket, like `ssh-agent`.
+- On Windows it emulates PuTTY's Pageant and serves the OpenSSH named pipe. See
+  [windows.md](windows.md).
+
+Contents: [Installation](#installation) | [Linux and macOS](#linux-and-macos) |
+[Windows](#windows) | [Managing keys](#managing-keys) |
+[First key and data safety](#first-key-and-data-safety) |
+[Key types](#key-types) | [Exit codes](#exit-codes) |
+[Troubleshooting](#troubleshooting)
 
 ## Installation
-mc-agent is distributed with the moolticute official installer. If you are not using
-those binaries, you can either get a copy of the binary of mc-agent from this [download page](https://calaos.fr/mooltipass/tools).
-Installation from source can be done with go with something like:
+
+### Releases
+
+Binaries are published on the
+[GitHub releases page](https://github.com/raoulh/mc-agent/releases). The asset
+names do not contain the version, so this URL always gives the latest release:
 
 ```
-$ go get github.com/raoulh/mc-agent
+https://github.com/raoulh/mc-agent/releases/latest/download/<asset>
 ```
 
-## Usage on Linux/macOS
+| Asset                        | Platform                         |
+|------------------------------|----------------------------------|
+| `mc-agent-linux-amd64`       | Linux, x86-64                    |
+| `mc-agent-linux-arm64`       | Linux, ARM64                     |
+| `mc-agent-macos-arm64`       | macOS, Apple Silicon             |
+| `mc-agent-macos-amd64`       | macOS, Intel                     |
+| `mc-agent-macos-universal`   | macOS, Intel and Apple Silicon   |
+| `mc-agent-windows-amd64.exe` | Windows, x86-64                  |
+| `mc-agent-windows-arm64.exe` | Windows, ARM64                   |
 
-Once [mc-agent](https://github.com/raoulh/mc-agent "mc-agent source
-code") binary is installed in your system the following consider it is
-accessible within your PATH. The agent behaves like a standard ssh-agent.
-It can be started the same way and it will export the standard SSH_AUTH_SOCK env variable.
+The macOS arm64 and universal builds run natively on Apple Silicon, without
+Rosetta.
 
-To start it normally by using a random socket path:
+Linux or macOS example:
 
-```
-$ mc-agent
-SSH_AUTH_SOCK=/tmp/moolticute-ssh-agent404882600/agent.sock; export SSH_AUTH_SOCK;
-```
-
-The agent will fork in the background.
-
-One common way of starting an ssh-agent is to put this in your .bashrc:
-```
-if ! pgrep -u "$USER" mc-agent > /dev/null; then
-    mc-agent > ~/.mc-agent-env
-fi
-if pgrep -u "$USER" mc-agent && grep -q 'SSH_AUTH_SOCK=' ~/.mc-agent-env; then
-    # once mc-agent started successfully override gnome-keyring ssh component
-    eval "$(<~/.mc-agent-env)"
-fi
+```sh
+mkdir -p ~/.local/bin
+curl -fsSL -o ~/.local/bin/mc-agent \
+  https://github.com/raoulh/mc-agent/releases/latest/download/mc-agent-linux-amd64
+chmod +x ~/.local/bin/mc-agent
+mc-agent --version
 ```
 
-That will start automatically the mc-agent once, and reuse the existing running one in all
-terminal you open after.
+Each release also has archives named `mc-agent_<version>_<os>_<arch>.tar.gz`
+(`.zip` on Windows). They contain the binary, the license, the README, the docs,
+`init/` and `contrib/`.
 
-### Add/List/Delete keys
+### Verify the download
 
-To manage keys in your mooltipass device, multiple ways can be used. One can use the standard `ssh-add`
-command.
+Every release has a `checksums.txt` and a build provenance attestation.
 
-Add a key:
-```
-$ ssh-add my-key-file.key
-```
-Delete all keys:
-```
-$ ssh-add -D
-```
-List keys:
-```
-$ ssh-add -l
+```sh
+curl -fsSLO https://github.com/raoulh/mc-agent/releases/latest/download/checksums.txt
+sha256sum --ignore-missing -c checksums.txt        # macOS: shasum -a 256 -c
 ```
 
-Another way is to directly use `mc-agent` from the terminal.
-Add a key:
-```
-$ mc-agent add my-key-file.key my_other_key
-```
-Delete all keys:
-```
-$ mc-agent delete -a
-```
-List public keys:
-```
-$ mc-agent public
+To check that the file was built by the release workflow of this repository,
+use the [GitHub CLI](https://cli.github.com/). The attestation covers
+`checksums.txt`; the checksums then cover every asset:
+
+```sh
+gh attestation verify checksums.txt --repo raoulh/mc-agent
 ```
 
-For the help of all command available in mc-agent please check:
-```
-$ mc-agent [command] --help
-```
+### With Go
 
-A third way of managing keys in your device is to use the Moolticute application.
+Go 1.27 or later:
 
-## Usage on Windows
-
-On windows, the agent emulates Putty agent. You need to stop pageant.exe (the putty agent) as mc-agent.exe replaces it. The agent can simply be started by checking *start ssh agent* in the moolticute app (settings tab). After a restart the agent should be running (check in Task manager). The usage is simple: just run Putty and it will connect to the agent.
-
-### Cygwin/Msys
-If you are using cygwin or msys and want to use the ssh-agent from there, it's a bit more complicated as it requires another layer: ssh-pageant. You can grab it from here: https://github.com/cuviper/ssh-pageant
-
-Then in your terminal, you would need to start this proxy in your .bashrc config file by adding:
-```
-eval $(/usr/bin/ssh-pageant -r -a "/tmp/.ssh-pageant-$USERNAME")
-```
-After that ssh from your cygwin/msys installation would use ssh-pageant -> mc-agent -> moolticuted -> your device :)
-
-### Windows WSL (Windows Subsystem for Linux)
-
-If you are using WSL and bash under Windows, you can follow the Linux procedure. `mc-agent` will run as a linux process and it will connect to the moolticuted.exe running as a windows process. Everything is straightforward.
-
-## macOS Specifics
-
-On osx, by default the system runs an ssh-agent that connects with Keyring for the key storage. For now I did not do any work on how to replace (disable it) the system agent with moolticute agent (help welcome). The agent should be started by hand in a terminal:
-```
-eval $(/Applications/Moolticute.app/Contents/MacOS/mc-agent --address /tmp/mc-agent.socket)
+```sh
+go install github.com/raoulh/mc-agent@latest
 ```
 
-In your other terminal you can first do:
+The binary lands in `$(go env GOPATH)/bin` (`~/go/bin` by default).
+
+## Linux and macOS
+
+### Start the agent
+
+mc-agent works like `ssh-agent`: it forks in the background and prints the
+commands that set `SSH_AUTH_SOCK` and `SSH_AGENT_PID`.
+
+```sh
+mkdir -p -m 700 "$XDG_RUNTIME_DIR"        # only needed if the directory does not exist
+eval "$(mc-agent --address "$XDG_RUNTIME_DIR/moolticute-ssh-agent.socket" -s)"
+ssh-add -l
 ```
-export SSH_AUTH_SOCK=/tmp/mc-agent.socket
+
+The parent directory of `--address` must exist; mc-agent does not create it.
+Without `--address`, mc-agent creates a private directory
+`/tmp/moolticute-ssh-agent*` for its socket and removes it on exit.
+
+If an agent already answers on the address, mc-agent reuses it and only prints
+the variables, so the command is safe to run from every shell. A socket left by
+a dead agent is replaced. A path that is not a socket, or a socket that is not
+served by an agent, is an error and is never deleted.
+
+Options:
+
+| Option                 | Effect                                                                 |
+|------------------------|------------------------------------------------------------------------|
+| `-a, --address`        | Socket path to listen on.                                              |
+| `-s`, `-c`             | Print Bourne shell (`-s`) or C shell (`-c`) commands. Default: C shell if `$SHELL` ends in `csh`, Bourne shell otherwise. |
+| `-k`                   | Stop the agent designated by `SSH_AGENT_PID` (only if that process is mc-agent) and print the commands that unset the variables: `eval "$(mc-agent -k)"`. |
+| `-n, --no-fork`        | Stay in the foreground, for systemd, launchd or Moolticute. Once the socket listens, it prints the environment in `ssh-agent` format on stdout. |
+| `--log-file FILE`      | Append the warnings and errors of the background agent to `FILE` (created with mode 0600). |
+| `--debug`              | Verbose logs. In fork mode they go to the terminal that started the agent. |
+| `-d, --duration`       | How long keys stay in memory after the last request. Default `15m`.     |
+| `-m, --moolticute_url` | Moolticute websocket. Default `ws://localhost:30035`.                  |
+| `--version`            | Print the version.                                                     |
+
+Security: the socket is created with mode 0600, so only your user can connect to
+it; a directory created by mc-agent is 0700. Concurrent starts are serialized
+with a lock, so two shells opening at once do not start two agents. On SIGINT,
+SIGTERM and SIGHUP the agent removes its socket before exiting.
+
+### Start it from your shell profile
+
+[`contrib/shell/mc-agent.sh`](../contrib/shell/mc-agent.sh) (bash, zsh) and
+[`contrib/shell/mc-agent.fish`](../contrib/shell/mc-agent.fish) start the agent
+if it is not running and export the variables. They need no environment file
+and no `pgrep`, and leave nothing in `/tmp`: the socket has a fixed path, and
+the check is "does an agent answer on this socket".
+
+```sh
+# ~/.bashrc or ~/.zshrc
+. /path/to/mc-agent.sh
 ```
-Then any ssh command typed in the terminal (that uses the correctly exported SSH_AUTH_SOCK) would use moolticute agent.
 
-## Notes
+```fish
+# fish: copy or link the file
+cp mc-agent.fish ~/.config/fish/conf.d/
+```
 
-> Note that if one need to use-back the classical ssh-agent just changed the value
-> of the SSH_AUTH_SOCK environment variable will do the tricks:
-> ```
-> $ readonly _MC_AGENT_SOCK=/tmp/moolticute-ssh-agent693404146/agent.sock
-> $ readonly  _SSH_AGENT_SOCK=/dev/shm/user/ssh-hEGNcVM1Dk1Q/agent.27852
->
-> $ SSH_AUTH_SOCK="${_SSH_AGENT_SOCK}" ssh-add -l
-> 256 SHA256:aUoc2OHexFL8E/JcJ/dAxG/Rt7Y+t7YkdaIjki/dLhE user@loulou (ED25519)
-> $ SSH_AUTH_SOCK="${_MC_AGENT_SOCK}" ssh-add -l
-> 2048 SHA256:vKkojvCuXc++hPmzUZgngU74FrHgoWhqiYeB7sCSxGs mpm (RSA)
-> ```
+They do nothing if `mc-agent` is not in `PATH`. Two variables tune them; set
+them before sourcing the script:
 
-> Note that, for simplicity an systemd service file is provided
-> [upstream](https://github.com/raoulh/mc-agent/blob/master/systemd/mc-agent.service "systemd unit file")
-> that could be run and enabled for non-privileged users:
-> ```
-> $ systemctl --user start mc-agent.service
-> $ systemctl --user enable mc-agent.service
-> ```
+| Variable        | Meaning                                                                                       |
+|-----------------|-----------------------------------------------------------------------------------------------|
+| `MC_AGENT_SOCK` | Socket path. Default: `$XDG_RUNTIME_DIR/mc-agent.sock` (`~/.cache` if `XDG_RUNTIME_DIR` is unset) on Linux, `${TMPDIR:-~/Library/Caches}/mc-agent.sock` on macOS. |
+| `MC_AGENT_ARGS` | Extra arguments for mc-agent, for example `-d 1h` or `--log-file ~/.mc-agent.log`.           |
+
+### Start it at login
+
+- **Linux (systemd)**: [`init/mc-agent.service`](../init/mc-agent.service) is a
+  user unit that runs
+  `mc-agent --no-fork --address=%t/moolticute-ssh-agent.socket`. Set
+  `SSH_AUTH_SOCK=$XDG_RUNTIME_DIR/moolticute-ssh-agent.socket` in your session.
+- **macOS (launchd)**: a LaunchAgent plist template; the socket is
+  `~/Library/Caches/moolticute-ssh-agent.socket`. Graphical applications need
+  `launchctl setenv SSH_AUTH_SOCK ...` to see it.
+
+Installation steps, logs and the plist are in [../init/README.md](../init/README.md).
+
+### Start it from Moolticute
+
+In the SSH tab of Moolticute, enable **Autostart SSH Agent**. Moolticute runs
+`mc-agent --no-fork` with the arguments you configure. The agent is then a
+child of Moolticute, not of your shell, so give it a fixed `--address` and set
+`SSH_AUTH_SOCK` to that path in your shell profile.
+
+### Go back to the system ssh-agent
+
+Unset the variables (`eval "$(mc-agent -k)"` if you started mc-agent from the
+shell) and set `SSH_AUTH_SOCK` to the socket of the other agent.
+
+## Windows
+
+mc-agent answers two kinds of clients at the same time:
+
+- **Pageant**: the hidden window that PuTTY, WinSCP, FileZilla and the other
+  Pageant clients look for. If a Pageant is already running, mc-agent prints a
+  message and exits instead of starting a second one.
+- **OpenSSH named pipe**: `\\.\pipe\openssh-ssh-agent`, used by the OpenSSH
+  client of Windows (`ssh.exe`, `ssh-add.exe`). It is on by default and only your
+  user can connect to it.
+
+| Option             | Effect                                                         |
+|--------------------|----------------------------------------------------------------|
+| `--no-pipe`        | Do not serve the named pipe; Pageant only.                     |
+| `--pipe-name NAME` | Serve `\\.\pipe\NAME` instead of `openssh-ssh-agent`. `NAME` is a plain name or the full local pipe path. |
+
+If the Windows `ssh-agent` service is running, it owns the default pipe:
+mc-agent warns and continues with Pageant only. To give the pipe to mc-agent,
+stop and disable the service from an administrator PowerShell:
+
+```powershell
+Stop-Service ssh-agent
+Set-Service ssh-agent -StartupType Disabled
+```
+
+Clients that do not use Pageant or the default pipe (Git for Windows, for
+instance) read `SSH_AUTH_SOCK`:
+
+```powershell
+setx SSH_AUTH_SOCK \\.\pipe\openssh-ssh-agent
+```
+
+Pageant clients pass requests in a shared memory block whose size they choose:
+8 KiB with old PuTTY versions, 256 KiB with recent ones. A reply that does not
+fit is answered with a failure. Post-quantum keys are large; use the named pipe
+for them.
+
+The executable has no console: `cmd.exe` and PowerShell do not wait for it. To
+use the command line, redirect its output (`mc-agent public | more`).
+
+WSL, Cygwin and MSYS are covered in [windows.md](windows.md), with the rest of
+the Windows details.
+
+## Managing keys
+
+### With ssh-add
+
+Because mc-agent is an SSH agent, the standard tools work:
+
+```sh
+ssh-add ~/.ssh/id_ed25519     # store the key on the device and load it
+ssh-add -l                    # fingerprints
+ssh-add -L                    # public keys
+```
+
+- `ssh-add -d` and `ssh-add -D` only make the agent forget keys in memory. They
+  do not touch the device, and the keys are read again on the next request. To
+  delete from the device, use `mc-agent delete`.
+- `ssh-add -t` (lifetime) and `-c` (confirm) are refused. Use `-d/--duration`
+  for the memory lifetime.
+- Locking (`ssh-add -x`) is not supported.
+
+### With mc-agent
+
+```sh
+mc-agent add ~/.ssh/id_ed25519 ~/.ssh/id_rsa   # store one or more key files
+mc-agent public                                # list the public keys
+mc-agent public -l                             # list the fingerprints
+mc-agent public 1                              # only key number 1
+mc-agent private 0 > key0.pem                  # export key 0 as PEM
+mc-agent delete 2                              # remove key number 2 from the device
+mc-agent delete --all                          # remove every key from the device
+```
+
+Key numbers are the ones shown by `mc-agent public`. Keys that mc-agent cannot
+parse (for example a type added by a later version) are kept on the device and
+are not numbered. `mc-agent private` prints an unprotected private key: redirect
+it to a safe place.
+
+A key file takes its comment from the OpenSSH container, or from the `.pub`
+file next to it. Certificates are stored with their key. A key that is already
+on the device, or listed twice, is skipped and reported.
+
+Encrypted key files: mc-agent asks for the passphrase on the terminal, three
+tries. Without a terminal it stops with an error. The Moolticute SSH tab uses
+`mc-agent cli` and cannot add encrypted keys: add them from a terminal.
+
+## First key and data safety
+
+All the keys of a device are stored in one block that is rewritten as a whole on
+every change. Moolticute answers with the same "failed" message when no key was
+ever stored and when the device refused the read (locked device, no card, prompt
+declined). If a write followed a refused read, it would replace the existing keys
+with only the new one.
+
+mc-agent therefore writes only after a successful read, or after the absence of
+keys is proven. Otherwise it stops with an explicit error and writes nothing.
+
+- **Mooltipass Mini BLE**: the absence of keys is proven without any prompt.
+  `ssh-add` and `mc-agent add` work from the first key.
+- **Mooltipass Mini (classic)**: the absence cannot be proven. The first key is
+  added with `mc-agent add`, which asks you to confirm, or with `--init`, which
+  skips the question. Use `--init` only on a device that has no SSH keys. Once
+  a key is stored, `ssh-add` works as usual.
+- **Locked device, no card, disconnected device**: explicit error, nothing is
+  written (see [Exit codes](#exit-codes)).
+
+## Key types
+
+| Type                            | Support                                                     |
+|---------------------------------|-------------------------------------------------------------|
+| `ssh-ed25519`                   | Read, sign, add.                                            |
+| `ecdsa-sha2-nistp256/384/521`   | Read, sign, add.                                            |
+| `ssh-rsa`                       | Read, sign, add.                                            |
+| `ssh-mldsa44-ed25519`           | Post-quantum, OpenSSH 10.6 or later. Read, sign, add.       |
+| `ssh-dss` (DSA)                 | Read and export only: OpenSSH 10 removed DSA, so it cannot sign. Keys already on a device are kept. |
+| `sk-*` (FIDO)                   | Refused, see below.                                         |
+
+Certificates (`*-cert-v01@openssh.com`) are kept with their key for every type
+above except DSA.
+
+All keys together are limited to 50 KiB, the limit of the Moolticute SSH node.
+A post-quantum key takes about 1.5 KiB. Going over the limit is reported before
+anything is written.
+
+### Post-quantum keys
+
+```sh
+ssh-keygen -t mldsa44-ed25519 -f ~/.ssh/id_pq
+ssh-add ~/.ssh/id_pq
+```
+
+When a post-quantum key is stored, mc-agent warns that older versions cannot
+read the device anymore: they stop at the first key type they do not know, and
+see an empty device. Update mc-agent on every computer that uses the same
+Mooltipass before storing such a key. On Windows, use the named pipe for these
+keys (see [Windows](#windows)).
+
+### FIDO keys
+
+`sk-ssh-ed25519@openssh.com` and `sk-ecdsa-sha2-nistp256@openssh.com` keys are
+refused. A FIDO key file only holds a handle: the private key never leaves the
+authenticator, which must be present to sign, so mc-agent could not sign with it.
+Use the native FIDO2 support of the Mooltipass instead.
+
+## Exit codes
+
+| Code | Meaning                                                                       |
+|------|-------------------------------------------------------------------------------|
+| 0    | Success.                                                                      |
+| 1    | Other error (bad key file, key already present, I/O...).                      |
+| 2    | Usage error.                                                                  |
+| 3    | Moolticute is not reachable.                                                  |
+| 4    | The device is not ready: locked, no card or disconnected.                     |
+| 5    | The read was refused or is ambiguous during a write; nothing was written.     |
+| 6    | Timeout.                                                                      |
+
+`--timeout DURATION` sets how long a command waits for the device (default 3
+minutes: the device may wait for you to confirm on its screen). `--init` is
+described in [First key and data safety](#first-key-and-data-safety).
+
+## Troubleshooting
+
+**`ssh-add` says it cannot open a connection to the agent.** `SSH_AUTH_SOCK` is
+not set in this shell. Check `echo $SSH_AUTH_SOCK`, or run the `eval` line again.
+On macOS, graphical applications need `launchctl setenv`, see
+[../init/README.md](../init/README.md).
+
+**`ssh-add -l` says "The agent has no identities".** The device is locked, has
+no card, or holds no key. Unlock it and try again; an empty device is read again
+on every request, so no restart is needed. Moolticute must be running.
+
+**Slow or stuck.** The device may be waiting for you to confirm a read on its
+screen.
+
+**See what the agent does.** Run it in the foreground with logs:
+
+```sh
+mc-agent --no-fork --debug --address "$XDG_RUNTIME_DIR/mc-test.sock"
+```
+
+For a background agent, write the warnings and errors to a file with
+`--log-file ~/.mc-agent.log`. Under systemd, use `journalctl --user -u mc-agent`.
+
+**Stale socket.** mc-agent replaces a socket whose agent is dead. If the start
+still fails, the path is not a socket or belongs to another program; the error
+message says which.
+
+**Stop the agent.** `eval "$(mc-agent -k)"`, or stop the systemd unit.
+
+**Windows.** See [windows.md](windows.md#troubleshooting).
+
+**Report a problem** at <https://github.com/raoulh/mc-agent/issues> with
+`mc-agent --version`, the OS, the Mooltipass model and the `--debug` output.
+Remove any key material from it.
