@@ -144,9 +144,9 @@ func TestCLIPrivateSelectsUsableKey(t *testing.T) {
 	if !strings.Contains(out, "PRIVATE KEY-----") {
 		t.Fatalf("no PEM output: %q", out)
 	}
-	out, _, _ = run(t, "-m", srv.URL(), "public", "7")
-	if !strings.Contains(out, "out of range") {
-		t.Errorf("out of range index accepted: %q", out)
+	out, errOut, _ := run(t, "-m", srv.URL(), "public", "7")
+	if out != "" || !strings.Contains(errOut, "out of range") {
+		t.Errorf("out of range index accepted: stdout %q, stderr %q", out, errOut)
 	}
 }
 
@@ -172,9 +172,9 @@ func TestCLIAddThenDelete(t *testing.T) {
 		t.Errorf("stored node differs from the legacy encoding")
 	}
 
-	out, _, _ = run(t, "-m", srv.URL(), "add", key)
-	if !strings.Contains(out, "already in the keychain") {
-		t.Errorf("duplicate add not reported: %q", out)
+	out, errOut, _ = run(t, "-m", srv.URL(), "add", key)
+	if out != "" || !strings.Contains(errOut, "already in the keychain") {
+		t.Errorf("duplicate add not reported on stderr: stdout %q, stderr %q", out, errOut)
 	}
 	if n := len(srv.Received()); n != 1 {
 		t.Errorf("duplicate add wrote the device: %d writes", n)

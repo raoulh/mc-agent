@@ -36,6 +36,7 @@ type Server struct {
 	hw          string
 	status      string
 	memoryMode  bool
+	noMemMgmt   bool
 	unplugged   bool
 	mute        bool
 	refuse      bool
@@ -133,6 +134,14 @@ func (s *Server) SetMemoryMode(on bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.memoryMode = on
+}
+
+// NoMemoryMgmt leaves memorymgmt_changed out of the greeting, as some
+// Moolticute versions do.
+func (s *Server) NoMemoryMgmt(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.noMemMgmt = on
 }
 
 // Unplug makes the daemon report no device connected.
@@ -261,7 +270,11 @@ func (s *Server) greeting() []string {
 	if s.unplugged {
 		return append(out, MPDisconnected())
 	}
-	return append(out, `{"msg":"mp_connected"}`, StatusChanged(s.status), MemoryMgmtChanged(s.memoryMode))
+	out = append(out, `{"msg":"mp_connected"}`, StatusChanged(s.status))
+	if s.noMemMgmt {
+		return out
+	}
+	return append(out, MemoryMgmtChanged(s.memoryMode))
 }
 
 func (s *Server) answer(msg, clientID string, in map[string]interface{}) []string {

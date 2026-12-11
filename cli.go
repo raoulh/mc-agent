@@ -223,13 +223,13 @@ const (
 func listKeysCommand(out, errOut io.Writer, node store.Node, action listAction, keyNum int) error {
 	keys, err := listKeys(errOut, node)
 	if err != nil {
-		fmt.Fprintln(out, "Error:", err)
+		fmt.Fprintln(errOut, "Error:", err)
 		return err
 	}
 
 	if keyNum >= len(keys) {
 		err := fmt.Errorf("%d is out of range. Only %d keys available.", keyNum, len(keys))
-		fmt.Fprintln(out, "Error:", err)
+		fmt.Fprintln(errOut, "Error:", err)
 		return err
 	}
 
@@ -262,9 +262,9 @@ func listKeysCommand(out, errOut io.Writer, node store.Node, action listAction, 
 	return nil
 }
 
-func delKeysCommand(out io.Writer, node store.Node, keyNum int) error {
+func delKeysCommand(out, errOut io.Writer, node store.Node, keyNum int) error {
 	if _, err := delKeys(node, keyNum); err != nil {
-		fmt.Fprintln(out, "Failed to delete key:", err)
+		fmt.Fprintln(errOut, "Failed to delete key:", err)
 		return err
 	}
 	fmt.Fprintln(out, "Key deleted successfully")
@@ -300,7 +300,7 @@ func delKeys(node store.Node, keyNum int) (keyList, error) {
 func addKeysCommand(out, errOut io.Writer, node store.Node, filenames []string, opts addOpts) error {
 	_, warnings, err := addKeys(errOut, node, filenames, opts)
 	if err != nil {
-		fmt.Fprintf(out, "Errors collected:\n%s", err)
+		fmt.Fprintf(errOut, "Errors collected:\n%s\n", strings.TrimSuffix(err.Error(), "\n"))
 		return err
 	}
 	printWarnings(errOut, warnings)

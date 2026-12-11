@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"time"
 
 	"github.com/google/uuid"
@@ -33,6 +32,11 @@ const (
 	DefaultHandshakeTimeout = 10 * time.Second
 	DefaultProbeTimeout     = 10 * time.Second
 )
+
+// memoryModeWait bounds the wait for memorymgmt_changed once the status is
+// known: some Moolticute versions never send it, and a device really in
+// memory management mode also reports the MMMMode status.
+const memoryModeWait = 300 * time.Millisecond
 
 type msgData struct {
 	Service         string `json:"service,omitempty"`
@@ -228,6 +232,17 @@ type session struct {
 	mmm    bool
 	// mmmKnown is set by the first memorymgmt_changed.
 	mmmKnown bool
+
+	// A gorilla read that times out breaks the connection for good, so one
+	// goroutine reads and next waits on it with its own deadline.
+	frames  chan frame
+	done    chan struct{}
+	readErr error
+}
+
+type frame struct {
+	raw []byte
+	err error
 }
 
 // open connects and waits for the device state, so that nothing is sent to
@@ -249,20 +264,36 @@ func (c *Client) open(ctx context.Context) (*session, error) {
 		}
 		return nil, fmt.Errorf("%w: dial %s: %w", ErrUnreachable, url, err)
 	}
-	s := &session{c: c, ctx: ctx, conn: conn}
+	s := &session{c: c, ctx: ctx, conn: conn, frames: make(chan frame), done: make(chan struct{})}
+	go s.read()
 	// The websocket API has no context support: unblock a pending read on cancel.
 	s.stop = context.AfterFunc(ctx, func() { _ = conn.Close() })
 
 	// Moolticute sends version_changed, then mp_connected, status_changed and
 	// memorymgmt_changed, or only mp_disconnected, to every new connection.
 	deadline := time.Now().Add(c.handshakeTimeout())
-	for !s.gone && (s.status == "" || !s.mmmKnown) {
+	for !s.gone && s.status == "" {
 		if _, err := s.next(deadline); err != nil {
 			s.close()
 			if errors.Is(err, errReadTimeout) {
 				return nil, fmt.Errorf("%w: it did not report the device state", ErrUnreachable)
 			}
 			return nil, err
+		}
+	}
+	if !s.gone && s.status == statusUnlocked && !s.mmmKnown {
+		wait := time.Now().Add(memoryModeWait)
+		if wait.After(deadline) {
+			wait = deadline
+		}
+		for !s.gone && !s.mmmKnown {
+			if _, err := s.next(wait); err != nil {
+				if errors.Is(err, errReadTimeout) {
+					break
+				}
+				s.close()
+				return nil, err
+			}
 		}
 	}
 	if err := s.ready(); err != nil {
@@ -273,6 +304,7 @@ func (c *Client) open(ctx context.Context) (*session, error) {
 }
 
 func (s *session) close() {
+	close(s.done)
 	s.stop()
 	_ = s.conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
 	_ = s.conn.Close()
@@ -323,22 +355,56 @@ func (s *session) roundTrip(req request, deadline time.Time) (*msgData, error) {
 	}
 }
 
+func (s *session) read() {
+	for {
+		_, raw, err := s.conn.ReadMessage()
+		select {
+		case s.frames <- frame{raw: raw, err: err}:
+		case <-s.done:
+			return
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// receive waits for the next message until deadline; a zero deadline waits
+// as long as the context allows.
+func (s *session) receive(deadline time.Time) ([]byte, error) {
+	if s.readErr != nil {
+		return nil, s.readErr
+	}
+	var expired <-chan time.Time
+	if !deadline.IsZero() {
+		t := time.NewTimer(time.Until(deadline))
+		defer t.Stop()
+		expired = t.C
+	}
+	select {
+	case f := <-s.frames:
+		if f.err == nil {
+			return f.raw, nil
+		}
+		if s.ctx.Err() != nil {
+			s.readErr = fmt.Errorf("moolticute: %w", s.ctx.Err())
+		} else {
+			s.readErr = fmt.Errorf("%w: read: %w", ErrUnreachable, f.err)
+		}
+		return nil, s.readErr
+	case <-expired:
+		return nil, errReadTimeout
+	case <-s.ctx.Done():
+		return nil, fmt.Errorf("moolticute: %w", s.ctx.Err())
+	}
+}
+
 // next reads one message and records the device state it carries. Raw
 // messages are never logged: answers carry the node data.
 func (s *session) next(deadline time.Time) (*response, error) {
-	if err := s.conn.SetReadDeadline(deadline); err != nil {
-		return nil, fmt.Errorf("moolticute: %w", err)
-	}
-	_, raw, err := s.conn.ReadMessage()
+	raw, err := s.receive(deadline)
 	if err != nil {
-		if s.ctx.Err() != nil {
-			return nil, fmt.Errorf("moolticute: %w", s.ctx.Err())
-		}
-		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() {
-			return nil, errReadTimeout
-		}
-		return nil, fmt.Errorf("%w: read: %w", ErrUnreachable, err)
+		return nil, err
 	}
 	var resp response
 	if err := json.Unmarshal(raw, &resp); err != nil {

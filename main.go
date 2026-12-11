@@ -80,7 +80,7 @@ func main() {
 
 	app.VarOpt("d duration", &timeoutClearKeys, "How long you want the agent to keep keys into memory (default to 15min)")
 	mcURL = app.StringOpt("m moolticute_url", moolticute.DefaultURL, "Use a different url for connecting to moolticute")
-	debugOpt = app.BoolOpt("debug", false, "Add debug log to stdout")
+	debugOpt = app.BoolOpt("debug", false, "Add debug logs to stderr, or to --log-file on Unix")
 	outputProgress = app.BoolOpt("p output_progress", false, "Used by moolticute GUI")
 	app.VarOpt("timeout", &requestTimeout, "How long to wait for Moolticute and the device, approval on the device included (default to 3min)")
 
@@ -128,7 +128,7 @@ func main() {
 			if *allKeys {
 				*keyNumber = -1
 			}
-			fail(delKeysCommand(os.Stdout, newClient(), *keyNumber))
+			fail(delKeysCommand(os.Stdout, os.Stderr, newClient(), *keyNumber))
 		}
 	})
 

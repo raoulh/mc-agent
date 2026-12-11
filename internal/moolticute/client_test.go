@@ -72,6 +72,8 @@ func TestGetClassification(t *testing.T) {
 		{"locked", func(s *mctest.Server) { s.SetStatus("Locked") }, moolticute.ErrNotReady, nil},
 		{"no card", func(s *mctest.Server) { s.SetStatus("NoCardInserted") }, moolticute.ErrNotReady, nil},
 		{"memory mode", func(s *mctest.Server) { s.SetMemoryMode(true) }, moolticute.ErrNotReady, nil},
+		{"memory mode status only", func(s *mctest.Server) { s.NoMemoryMgmt(true); s.SetStatus("MMMMode") },
+			moolticute.ErrNotReady, nil},
 		{"unplugged", func(s *mctest.Server) { s.Unplug(true) }, moolticute.ErrNotReady, nil},
 		{"unplugged during request", func(s *mctest.Server) { s.SetNode(svc, "AAEC"); s.UnplugOnRequest(true) },
 			moolticute.ErrNotReady, []string{"get_data_node"}},
@@ -119,6 +121,8 @@ func TestSetClassification(t *testing.T) {
 		{"failed without message", func(s *mctest.Server) { s.FailWith("") }, moolticute.ErrRefused, true},
 		{"locked", func(s *mctest.Server) { s.SetStatus("Locked") }, moolticute.ErrNotReady, false},
 		{"memory mode", func(s *mctest.Server) { s.SetMemoryMode(true) }, moolticute.ErrNotReady, false},
+		{"memory mode status only", func(s *mctest.Server) { s.NoMemoryMgmt(true); s.SetStatus("MMMMode") },
+			moolticute.ErrNotReady, false},
 		{"unplugged", func(s *mctest.Server) { s.Unplug(true) }, moolticute.ErrNotReady, false},
 		{"unplugged during request", func(s *mctest.Server) { s.UnplugOnRequest(true) }, moolticute.ErrNotReady, true},
 	}
@@ -245,5 +249,22 @@ func TestDebugLogHidesNodeData(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), nodeData) {
 		t.Fatalf("node data in the logs: %q", logs.String())
+	}
+}
+
+// Some Moolticute versions never send memorymgmt_changed: the client waits
+// for it briefly, then works on the same connection.
+func TestWithoutMemoryMgmtChanged(t *testing.T) {
+	srv, c, _ := newClient(t)
+	srv.NoMemoryMgmt(true)
+	if err := c.SetDataNode(ctx(t), svc, "AAEC"); err != nil {
+		t.Fatal(err)
+	}
+	d, found, err := c.GetDataNode(ctx(t), svc)
+	if err != nil || !found || d != "AAEC" {
+		t.Fatalf("got %q %v %v", d, found, err)
+	}
+	if got := srv.Requests(); strings.Join(got, ",") != "set_data_node,get_data_node" {
+		t.Fatalf("requests %v", got)
 	}
 }

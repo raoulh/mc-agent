@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -36,28 +35,29 @@ func TestCLIExitCodes(t *testing.T) {
 		code  int
 		out   string // stdout prefix
 		write bool
+		err   string // in stderr
 	}{
-		{"list", "all", nil, []string{"cli", "-c", "list"}, exitOK, `[{"PublicKey"`, false},
-		{"list locked", "all", locked, []string{"cli", "-c", "list"}, exitNotReady, jsonErr, false},
-		{"list unplugged", "all", func(s *mctest.Server) { s.Unplug(true) }, []string{"cli", "-c", "list"}, exitNotReady, jsonErr, false},
-		{"list in memory mode", "all", func(s *mctest.Server) { s.SetMemoryMode(true) }, []string{"cli", "-c", "list"}, exitNotReady, jsonErr, false},
-		{"list refused", "all", refused, []string{"cli", "-c", "list"}, exitRefused, jsonErr, false},
-		{"list refused on Mini", "all", func(s *mctest.Server) { mini(s); refused(s) }, []string{"cli", "-c", "list"}, exitOK, "[]\n", false},
-		{"list timeout", "all", func(s *mctest.Server) { s.Silent(true) }, []string{"--timeout", "300ms", "cli", "-c", "list"}, exitTimeout, jsonErr, false},
-		{"public locked", "all", locked, []string{"public"}, exitNotReady, "Error:", false},
-		{"public out of range", "all", nil, []string{"public", "7"}, exitError, "Error:", false},
-		{"private refused", "all", refused, []string{"private", "0"}, exitRefused, "Error:", false},
-		{"cli add on Mini", "", mini, []string{"cli", "-c", "add", "--key", ed25519Key}, exitRefused, jsonErr, false},
-		{"add on Mini without terminal", "", mini, []string{"add", ed25519Key}, exitRefused, "Errors collected:", false},
-		{"add --init on Mini", "", mini, []string{"add", "--init", ed25519Key}, exitOK, "Key added successfully", true},
-		{"add --init on a readable device", "empty", nil, []string{"add", "--init", ed25519Key}, exitOK, "Key added successfully", true},
-		{"cli add locked", "empty", locked, []string{"cli", "-c", "add", "--key", ed25519Key}, exitNotReady, jsonErr, false},
-		{"cli add refused", "empty", refused, []string{"cli", "-c", "add", "--key", ed25519Key}, exitRefused, jsonErr, false},
-		{"delete on Mini", "", mini, []string{"delete", "0"}, exitRefused, "Failed to delete key", false},
-		{"cli delete on Mini", "", mini, []string{"cli", "-c", "delete", "--num", "0"}, exitRefused, jsonErr, false},
-		{"delete --all locked", "all", locked, []string{"delete", "--all"}, exitNotReady, "Failed to delete key", false},
-		{"unknown cli action", "all", nil, []string{"cli", "-c", "bogus"}, exitUsage, jsonErr, false},
-		{"unknown option", "all", nil, []string{"public", "--bogus"}, exitUsage, "", false},
+		{"list", "all", nil, []string{"cli", "-c", "list"}, exitOK, `[{"PublicKey"`, false, ""},
+		{"list locked", "all", locked, []string{"cli", "-c", "list"}, exitNotReady, jsonErr, false, ""},
+		{"list unplugged", "all", func(s *mctest.Server) { s.Unplug(true) }, []string{"cli", "-c", "list"}, exitNotReady, jsonErr, false, ""},
+		{"list in memory mode", "all", func(s *mctest.Server) { s.SetMemoryMode(true) }, []string{"cli", "-c", "list"}, exitNotReady, jsonErr, false, ""},
+		{"list refused", "all", refused, []string{"cli", "-c", "list"}, exitRefused, jsonErr, false, ""},
+		{"list refused on Mini", "all", func(s *mctest.Server) { mini(s); refused(s) }, []string{"cli", "-c", "list"}, exitOK, "[]\n", false, ""},
+		{"list timeout", "all", func(s *mctest.Server) { s.Silent(true) }, []string{"--timeout", "300ms", "cli", "-c", "list"}, exitTimeout, jsonErr, false, ""},
+		{"public locked", "all", locked, []string{"public"}, exitNotReady, "", false, "Error:"},
+		{"public out of range", "all", nil, []string{"public", "7"}, exitError, "", false, "Error:"},
+		{"private refused", "all", refused, []string{"private", "0"}, exitRefused, "", false, "Error:"},
+		{"cli add on Mini", "", mini, []string{"cli", "-c", "add", "--key", ed25519Key}, exitRefused, jsonErr, false, ""},
+		{"add on Mini without terminal", "", mini, []string{"add", ed25519Key}, exitRefused, "", false, "Errors collected:"},
+		{"add --init on Mini", "", mini, []string{"add", "--init", ed25519Key}, exitOK, "Key added successfully", true, ""},
+		{"add --init on a readable device", "empty", nil, []string{"add", "--init", ed25519Key}, exitOK, "Key added successfully", true, ""},
+		{"cli add locked", "empty", locked, []string{"cli", "-c", "add", "--key", ed25519Key}, exitNotReady, jsonErr, false, ""},
+		{"cli add refused", "empty", refused, []string{"cli", "-c", "add", "--key", ed25519Key}, exitRefused, jsonErr, false, ""},
+		{"delete on Mini", "", mini, []string{"delete", "0"}, exitRefused, "", false, "Failed to delete key"},
+		{"cli delete on Mini", "", mini, []string{"cli", "-c", "delete", "--num", "0"}, exitRefused, jsonErr, false, ""},
+		{"delete --all locked", "all", locked, []string{"delete", "--all"}, exitNotReady, "", false, "Failed to delete key"},
+		{"unknown cli action", "all", nil, []string{"cli", "-c", "bogus"}, exitUsage, jsonErr, false, ""},
+		{"unknown option", "all", nil, []string{"public", "--bogus"}, exitUsage, "", false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := device(t, tc.node)
@@ -66,7 +66,7 @@ func TestCLIExitCodes(t *testing.T) {
 			}
 			out, errOut, code := run(t, append([]string{"-m", srv.URL()}, tc.args...)...)
 			t.Logf("stdout %q\nstderr %q", out, errOut)
-			if code != tc.code || !strings.HasPrefix(out, tc.out) {
+			if code != tc.code || !strings.HasPrefix(out, tc.out) || tc.out == "" && out != "" || !strings.Contains(errOut, tc.err) {
 				t.Errorf("exit %d, stdout %q, stderr %q", code, out, errOut)
 			}
 			if got := writesDevice(srv); got != tc.write {
@@ -123,8 +123,8 @@ func TestAddConfirmation(t *testing.T) {
 				prompts = append(prompts, p)
 				return tc.answer
 			}
-			var out bytes.Buffer
-			err := addKeysCommand(&out, io.Discard, &moolticute.Client{URL: srv.URL()}, []string{ed25519Key}, tc.opts(confirm))
+			var out, errOut bytes.Buffer
+			err := addKeysCommand(&out, &errOut, &moolticute.Client{URL: srv.URL()}, []string{ed25519Key}, tc.opts(confirm))
 			if len(prompts) != tc.asked {
 				t.Errorf("asked %d times, want %d", len(prompts), tc.asked)
 			}
@@ -137,8 +137,11 @@ func TestAddConfirmation(t *testing.T) {
 			if !tc.write && exitCode(err) != exitRefused {
 				t.Errorf("exit code %d for %v", exitCode(err), err)
 			}
-			if !tc.write && !strings.Contains(out.String(), "mc-agent add --init") {
-				t.Errorf("refusal does not tell how to store the first key: %q", out.String())
+			if !tc.write && !strings.Contains(errOut.String(), "mc-agent add --init") {
+				t.Errorf("refusal does not tell how to store the first key: %q", errOut.String())
+			}
+			if !tc.write && out.Len() != 0 {
+				t.Errorf("error on stdout: %q", out.String())
 			}
 		})
 	}
