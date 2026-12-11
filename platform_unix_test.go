@@ -99,6 +99,8 @@ func fakeAgent(t *testing.T, path string, mode os.FileMode) {
 			if err != nil {
 				return
 			}
+			// Closing before the probe is read can fail the client's write.
+			_, _ = io.ReadFull(c, make([]byte, len(agentProbe)))
 			_, _ = c.Write([]byte{0, 0, 0, 1, 6})
 			_ = c.Close()
 		}
