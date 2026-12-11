@@ -113,6 +113,38 @@ When the answer is ambiguous it refuses, unless the user asked for it
 explicitly (`--init`, or the confirmation of `mc-agent add`). The user-facing
 side is in [mc-agent.md](mc-agent.md#first-key-and-data-safety).
 
+### Proving that the node is missing
+
+Only the Mooltipass Mini BLE can prove it. After a failed `get_data_node`, mc-agent
+takes the node as missing only if all of these hold, within the probe deadline
+(10 seconds):
+
+- the device stays `Unlocked` and out of memory management mode;
+- `data_node_exists` answers `exists: false`;
+- two `list_files_cache` requests, at least 1 second apart, both get a
+  `files_cache_list` with `sync: true`, the same set of names, and no name equal
+  to the service (compared without case: Moolticute stores it in lower case).
+  Two empty lists count, which is the case of a device that never held a file.
+
+`data_node_exists` alone is not enough: while Moolticute fetches the file list
+from the device (after a connection, or after a change of card), it answers
+from a list that is empty or partial, and it still says `sync: true`. The fetch
+clears the list, fills it, then pushes the full list to every client. So a
+`files_cache_list` that mc-agent did not ask for marks the end of a fetch:
+mc-agent restarts the comparison from it. A second request a second later
+catches a fetch still running, because its list has grown in between.
+
+Everything else is ambiguous: no list (Moolticute does not answer while the
+device is locked), `sync: false`, two different lists, the service in the list
+while `data_node_exists` says no, or the deadline reached. The check adds about
+one second, and only when the node looks missing.
+
+Known limits: a fetch that waits behind other device jobs for more than a
+second, or that fails half way, leaves the same partial list twice and is never
+pushed. The probe then trusts `data_node_exists`, which answers from that same
+list. The classic Mini has no reliable `data_node_exists`: a failed read is
+always ambiguous there.
+
 ## Adding a key type
 
 For a new OpenSSH key type (for example a future `ssh-mldsa87-p384`):

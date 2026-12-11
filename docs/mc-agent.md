@@ -354,13 +354,21 @@ Use the native FIDO2 support of the Mooltipass instead.
 | 2    | Usage error.                                                                  |
 | 3    | Moolticute is not reachable.                                                  |
 | 4    | The device is not ready: locked, no card or disconnected.                     |
-| 5    | The read was refused or is ambiguous during a write; nothing was written.     |
+| 5    | Refused or not confirmed on the device, or ambiguous read; nothing written.   |
 | 6    | Timeout.                                                                      |
 
 Every command (`public`, `private`, `add`, `delete`, `cli`) exits with these
 codes, and so does the agent when it cannot start. Code 2 also covers a command
 line that mc-agent cannot parse. In `cli` mode the code comes with the JSON
 error.
+
+Code 5 also covers a confirmation cancelled on the device or not given in time:
+Moolticute gives up on some of them after 3 seconds.
+
+When the connection drops, the device locks or the time runs out after the keys
+were sent to the device (codes 3, 4 or 6), the message says that the write may
+have happened anyway: check with `mc-agent public -l` (or `cli -c list`) before
+trying again.
 
 `--timeout DURATION` sets how long a command waits for the device (default 3
 minutes: the device may wait for you to confirm on its screen). `--init` is
