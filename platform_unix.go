@@ -31,7 +31,8 @@ SSH_AUTH_SOCK and SSH_AGENT_PID. Evaluate them from your shell startup file:
 
 If an agent already listens on the address, it is reused. Use -c for csh syntax, -s for sh
 syntax (the default follows $SHELL), and -k to stop the agent designated by SSH_AGENT_PID.
-Under systemd or launchd, use --no-fork: nothing is printed then.
+With --no-fork the agent stays in the foreground (for systemd or launchd) and prints the same
+commands once it listens.
 
 For more information: https://github.com/raoulh/mc-agent/blob/master/docs/mc-agent.md`
 
@@ -407,7 +408,6 @@ func serve(a *mcagent.Agent, path string) error {
 	if !isOwnedTempDir(ownedDir) {
 		ownedDir = ""
 	}
-	announce := false
 	if path == "" {
 		dir, err := os.MkdirTemp(tmpRoot, tmpPrefix)
 		if err != nil {
@@ -415,8 +415,6 @@ func serve(a *mcagent.Agent, path string) error {
 		}
 		ownedDir = dir
 		path = filepath.Join(dir, "agent.sock")
-		// Nobody else knows where this socket is.
-		announce = true
 	}
 	defer func() {
 		if ownedDir != "" && filepath.Dir(path) == ownedDir {
@@ -433,6 +431,7 @@ func serve(a *mcagent.Agent, path string) error {
 	if errors.As(err, &running) {
 		slog.Info("an agent already serves this socket, exiting", "socket", path)
 		ownedDir = ""
+		writeEnv(out, useCsh(), path, running.pid)
 		return nil
 	}
 	if err != nil {
@@ -447,9 +446,8 @@ func serve(a *mcagent.Agent, path string) error {
 	}()
 
 	slog.Debug("starting Moolticute SSH agent", "socket", path)
-	if announce {
-		writeEnv(out, useCsh(), path, os.Getpid())
-	}
+	// The detached child of the fork mode has stdout on /dev/null.
+	writeEnv(out, useCsh(), path, os.Getpid())
 
 	for {
 		c, err := l.Accept()

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"net"
@@ -533,5 +534,79 @@ func TestGlobalFlagsDoNotShadowCliAction(t *testing.T) {
 	out, _, code := run(t, "-m", srv.URL(), "-p", "cli", "-c", "list")
 	if code != 0 || out == "" {
 		t.Errorf("exit %d, stdout %q", code, out)
+	}
+}
+
+// The foreground daemon announces its environment like `ssh-agent -D` once
+// the socket answers.
+func TestNoForkPrintsEnvironment(t *testing.T) {
+	srv := mctest.New(t)
+	for _, tc := range []struct {
+		shell string
+		want  []string
+	}{
+		{"/bin/bash", []string{"SSH_AUTH_SOCK=%s; export SSH_AUTH_SOCK;", "SSH_AGENT_PID=%d; export SSH_AGENT_PID;", "echo Agent pid %d;"}},
+		{"/bin/tcsh", []string{"setenv SSH_AUTH_SOCK %s;", "setenv SSH_AGENT_PID %d;", "echo Agent pid %d;"}},
+	} {
+		t.Run(filepath.Base(tc.shell), func(t *testing.T) {
+			sock := filepath.Join(shortDir(t), "a.sock")
+			cmd := exec.Command(binPath, "-m", srv.URL(), "--no-fork", "--address", sock)
+			cmd.Env = append(os.Environ(), "SHELL="+tc.shell, "MC_AGENT_TMPDIR=")
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			pid := cmd.Process.Pid
+			waited := make(chan struct{})
+			go func() { _ = cmd.Wait(); close(waited) }()
+			t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGTERM) })
+
+			lines := make(chan string, 8)
+			go func() {
+				sc := bufio.NewScanner(stdout)
+				for sc.Scan() {
+					lines <- sc.Text()
+				}
+				close(lines)
+			}()
+			for i, w := range tc.want {
+				w = strings.Replace(w, "%s", sock, 1)
+				var line string
+				select {
+				case line = <-lines:
+				case <-time.After(10 * time.Second):
+					t.Fatalf("no line %d on stdout", i)
+				}
+				if want := strings.Replace(w, "%d", strconv.Itoa(pid), 1); line != want {
+					t.Errorf("line %d = %q, want %q", i, line, want)
+				}
+			}
+			// The line is printed only once the socket is listening.
+			fi, err := os.Stat(sock)
+			if err != nil || fi.Mode().Type() != os.ModeSocket {
+				t.Fatalf("socket: %v %v", fi, err)
+			}
+
+			// A second foreground start finds the live agent and announces it.
+			out, errOut, code := mcAgent(t, srv, []string{"SHELL=" + tc.shell}, "--no-fork", "--address", sock)
+			if code != 0 || errOut != "" || !strings.Contains(out, strconv.Itoa(pid)) {
+				t.Errorf("second start: exit %d, stdout %q, stderr %q", code, out, errOut)
+			}
+
+			if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-waited:
+			case <-time.After(10 * time.Second):
+				t.Fatal("daemon did not stop")
+			}
+			if !gone(sock) {
+				t.Error("socket left behind")
+			}
+		})
 	}
 }
