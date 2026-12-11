@@ -2,7 +2,8 @@
 # ~/.config/fish/conf.d/; sourcing it again changes nothing.
 #
 # mc-agent reuses the agent already listening on the socket, so no state is
-# kept in files. Set MC_AGENT_SOCK to use another socket.
+# kept in files. Set MC_AGENT_SOCK to use another socket, MC_AGENT_ARGS for
+# extra options (for example "--log-file $HOME/.cache/mc-agent.log").
 
 if type -q mc-agent
     if not set -q MC_AGENT_SOCK

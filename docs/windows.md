@@ -63,8 +63,9 @@ To keep the service, give mc-agent another pipe (`--pipe-name mc-agent`) and set
 
 ## Command line
 
-Because the executable has no console, `cmd.exe` and PowerShell start it and
-return at once, and its output goes nowhere. Redirect the output:
+Because the executable has no console of its own, `cmd.exe` and PowerShell
+start it and return at once; its output is written to the parent console but can
+arrive after the prompt. Pipe the output to make the shell wait:
 
 ```powershell
 mc-agent public | more
@@ -84,9 +85,27 @@ ssh-add.exe C:\Users\me\.ssh\id_ed25519
 ## WSL
 
 Inside WSL, mc-agent runs as a Linux program and follows the
-[Linux instructions](mc-agent.md#linux-and-macos). It must reach the Moolticute daemon
-of Windows: pass its address with `-m ws://<host>:30035` if `localhost` does not
-work from your WSL setup.
+[Linux instructions](mc-agent.md#linux-and-macos). It must reach the Moolticute
+daemon of Windows, which listens on `localhost:30035`.
+
+- **WSL 1** uses the network of Windows: the default
+  `-m ws://localhost:30035` works.
+- **WSL 2, NAT mode** (the default): `localhost` inside WSL is the WSL virtual
+  machine, not Windows, so the default address does not reach Moolticute.
+- **WSL 2, mirrored mode**: `localhost` reaches the Windows servers again.
+  Enable it on Windows 11 22H2 or later in `%UserProfile%\.wslconfig`, then run
+  `wsl --shutdown` and restart WSL:
+
+  ```ini
+  [wsl2]
+  networkingMode=mirrored
+  ```
+
+  See [Accessing network applications with WSL](https://learn.microsoft.com/en-us/windows/wsl/networking#mirrored-mode-networking).
+
+Another way, not tested: skip the Linux agent and use the Windows one from WSL
+through its named pipe, by relaying `\\.\pipe\openssh-ssh-agent` to a unix
+socket with `npiperelay` and `socat`.
 
 ## Cygwin and MSYS
 
@@ -103,7 +122,7 @@ eval $(/usr/bin/ssh-pageant -r -a "/tmp/.ssh-pageant-$USERNAME")
 - **A warning says the pipe is already in use**: the Windows ssh-agent service is
   running, see above.
 - **"a Pageant is already running"**: stop the other Pageant (or mc-agent).
-- **No output from `mc-agent` in a terminal**: redirect it, see
+- **Output of `mc-agent` is missing or late in a terminal**: pipe it, see
   [Command line](#command-line).
 - **A Pageant client fails to list a post-quantum key**: use the named pipe, or
   update PuTTY.

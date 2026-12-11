@@ -56,19 +56,22 @@ Each release also has archives named `mc-agent_<version>_<os>_<arch>.tar.gz`
 
 ### Verify the download
 
-Every release has a `checksums.txt` and a build provenance attestation.
+Every release has a `checksums.txt` and a build provenance attestation for
+each file it lists (the assets and the archives). Download the asset and
+`checksums.txt` into the same directory, then check the integrity:
 
 ```sh
 curl -fsSLO https://github.com/raoulh/mc-agent/releases/latest/download/checksums.txt
 sha256sum --ignore-missing -c checksums.txt        # macOS: shasum -a 256 -c
 ```
 
-To check that the file was built by the release workflow of this repository,
-use the [GitHub CLI](https://cli.github.com/). The attestation covers
-`checksums.txt`; the checksums then cover every asset:
+`checksums.txt` is not attested itself: this step proves the download is intact,
+not where it comes from. To check that the asset was built by the release
+workflow of this repository, use the [GitHub CLI](https://cli.github.com/) on
+the asset itself:
 
 ```sh
-gh attestation verify checksums.txt --repo raoulh/mc-agent
+gh attestation verify mc-agent-linux-amd64 --repo raoulh/mc-agent
 ```
 
 ### With Go
@@ -209,8 +212,9 @@ Pageant clients pass requests in a shared memory block whose size they choose:
 fit is answered with a failure. Post-quantum keys are large; use the named pipe
 for them.
 
-The executable has no console: `cmd.exe` and PowerShell do not wait for it. To
-use the command line, redirect its output (`mc-agent public | more`).
+The executable has no console of its own: `cmd.exe` and PowerShell do not wait
+for it, so its output can arrive after the prompt. To use the command line,
+pipe its output (`mc-agent public | more`).
 
 WSL, Cygwin and MSYS are covered in [windows.md](windows.md), with the rest of
 the Windows details.
@@ -228,10 +232,14 @@ ssh-add -L                    # public keys
 ```
 
 - `ssh-add -d` and `ssh-add -D` only make the agent forget keys in memory. They
-  do not touch the device, and the keys are read again on the next request. To
-  delete from the device, use `mc-agent delete`.
+  do not touch the device, and the keys come back when they expire
+  (`-d/--duration`) or when the agent restarts. To delete from the device, use
+  `mc-agent delete`.
 - `ssh-add -t` (lifetime) and `-c` (confirm) are refused. Use `-d/--duration`
   for the memory lifetime.
+- When the device cannot tell whether it already holds keys (see
+  [First key and data safety](#first-key-and-data-safety)), `ssh-add` is refused
+  and nothing is written. Store the first key with `mc-agent add --init`.
 - Locking (`ssh-add -x`) is not supported.
 
 ### With mc-agent
@@ -246,6 +254,13 @@ mc-agent delete 2                              # remove key number 2 from the de
 mc-agent delete --all                          # remove every key from the device
 ```
 
+`delete --all` writes an empty list without reading the device first, so it
+works even when the keys cannot be read. A locked device still fails (exit
+code 4).
+
+Errors are printed on stderr, prefixed with `✘` or `Error:`; results go to
+stdout. `mc-agent --version` prints `mc-agent <version>`.
+
 Key numbers are the ones shown by `mc-agent public`. Keys that mc-agent cannot
 parse (for example a type added by a later version) are kept on the device and
 are not numbered. `mc-agent private` prints an unprotected private key: redirect
@@ -256,8 +271,18 @@ file next to it. Certificates are stored with their key. A key that is already
 on the device, or listed twice, is skipped and reported.
 
 Encrypted key files: mc-agent asks for the passphrase on the terminal, three
-tries. Without a terminal it stops with an error. The Moolticute SSH tab uses
-`mc-agent cli` and cannot add encrypted keys: add them from a terminal.
+tries (an empty answer counts as a wrong one). Without a terminal it stops with
+an error. The Moolticute SSH tab uses `mc-agent cli` and cannot add encrypted
+keys: add them from a terminal.
+
+### With `mc-agent cli`
+
+Moolticute runs `mc-agent cli` and reads one line of JSON on stdout: an array of
+`{"PublicKey", "PrivateKey", "Fingerprint"}` objects, or on failure
+`{"error": true, "error_message": "..."}`. Warnings go to stderr. The exit code
+is the same as in the other modes. `cli -c add` never asks for confirmation:
+when the device cannot tell whether it holds keys, it refuses, whatever the
+terminal.
 
 ## First key and data safety
 
@@ -273,9 +298,12 @@ keys is proven. Otherwise it stops with an explicit error and writes nothing.
 - **Mooltipass Mini BLE**: the absence of keys is proven without any prompt.
   `ssh-add` and `mc-agent add` work from the first key.
 - **Mooltipass Mini (classic)**: the absence cannot be proven. The first key is
-  added with `mc-agent add`, which asks you to confirm, or with `--init`, which
-  skips the question. Use `--init` only on a device that has no SSH keys. Once
-  a key is stored, `ssh-add` works as usual.
+  added with `mc-agent add`, which asks you to confirm on the terminal (without
+  a terminal the answer is "no"), or with `--init`, which skips the question.
+  Use `--init` only on a device that has no SSH keys. `ssh-add` and
+  `mc-agent cli -c add` refuse in this case. Once a key is stored, `ssh-add`
+  works as usual. `mc-agent public` still works and shows an empty list with a
+  warning.
 - **Locked device, no card, disconnected device**: explicit error, nothing is
   written (see [Exit codes](#exit-codes)).
 
@@ -328,6 +356,11 @@ Use the native FIDO2 support of the Mooltipass instead.
 | 4    | The device is not ready: locked, no card or disconnected.                     |
 | 5    | The read was refused or is ambiguous during a write; nothing was written.     |
 | 6    | Timeout.                                                                      |
+
+Every command (`public`, `private`, `add`, `delete`, `cli`) exits with these
+codes, and so does the agent when it cannot start. Code 2 also covers a command
+line that mc-agent cannot parse. In `cli` mode the code comes with the JSON
+error.
 
 `--timeout DURATION` sets how long a command waits for the device (default 3
 minutes: the device may wait for you to confirm on its screen). `--init` is
