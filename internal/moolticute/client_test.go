@@ -23,7 +23,8 @@ func newClient(t *testing.T) (*mctest.Server, *moolticute.Client, *bytes.Buffer)
 		URL:              srv.URL(),
 		Progress:         &progress,
 		HandshakeTimeout: 2 * time.Second,
-		ProbeTimeout:     200 * time.Millisecond,
+		ProbeTimeout:     time.Second,
+		CacheInterval:    50 * time.Millisecond,
 	}
 	return srv, c, &progress
 }
@@ -60,7 +61,7 @@ func TestGetClassification(t *testing.T) {
 		want  error
 		reqs  []string
 	}{
-		{"missing on BLE", func(*mctest.Server) {}, nil, []string{"get_data_node", "data_node_exists"}},
+		{"missing on BLE", func(*mctest.Server) {}, nil, []string{"get_data_node", "data_node_exists", "list_files_cache", "list_files_cache"}},
 		{"refused on BLE", func(s *mctest.Server) { s.SetNode(svc, "AAEC"); s.Refuse(true) },
 			moolticute.ErrRefused, []string{"get_data_node", "data_node_exists"}},
 		{"missing on Mini", func(s *mctest.Server) { s.SetHardware("mini") },
@@ -94,6 +95,9 @@ func TestGetClassification(t *testing.T) {
 			srv, c, _ := newClient(t)
 			if tt.name == "no device state" {
 				c.HandshakeTimeout = 100 * time.Millisecond
+			}
+			if tt.name == "no data_node_exists" {
+				c.ProbeTimeout = 200 * time.Millisecond
 			}
 			tt.setup(srv)
 			d, found, err := c.GetDataNode(ctx(t), svc)
@@ -266,5 +270,149 @@ func TestWithoutMemoryMgmtChanged(t *testing.T) {
 	}
 	if got := srv.Requests(); strings.Join(got, ",") != "set_data_node,get_data_node" {
 		t.Fatalf("requests %v", got)
+	}
+}
+
+// A missing node is proven only by data_node_exists and two equal files
+// cache lists in sync without it; anything else must stay ambiguous, so that
+// no caller writes over keys it could not read.
+func TestProofOfAbsence(t *testing.T) {
+	const other = "another service"
+	twoLists := []string{"get_data_node", "data_node_exists", "list_files_cache", "list_files_cache"}
+	tests := []struct {
+		name  string
+		setup func(*mctest.Server, *moolticute.Client)
+		want  error
+		reqs  []string
+	}{
+		{"empty cache", func(*mctest.Server, *moolticute.Client) {}, nil, twoLists},
+		{"other names only", func(s *mctest.Server, _ *moolticute.Client) { s.SetNode(other, "AAEC") }, nil, twoLists},
+		{"fetch then push", func(s *mctest.Server, _ *moolticute.Client) { s.SetNode(other, "AAEC"); s.FetchFilesCache(true) },
+			nil, twoLists},
+		{"name in the cache", func(s *mctest.Server, _ *moolticute.Client) { s.SetFilesCache(true, other, "moolticute ssh keys") },
+			moolticute.ErrAmbiguous, []string{"get_data_node", "data_node_exists", "list_files_cache"}},
+		{"cache not in sync", func(s *mctest.Server, _ *moolticute.Client) { s.SetFilesCache(false) },
+			moolticute.ErrAmbiguous, []string{"get_data_node", "data_node_exists", "list_files_cache"}},
+		{"fetch in progress", func(s *mctest.Server, _ *moolticute.Client) { s.SetNode(other, "AAEC"); s.FetchFilesCache(false) },
+			moolticute.ErrAmbiguous, twoLists},
+		{"partial list then push", func(s *mctest.Server, _ *moolticute.Client) {
+			s.SetFilesCache(true, other, "moolticute ssh keys")
+			s.FetchFilesCache(true, other)
+		}, moolticute.ErrAmbiguous, []string{"get_data_node", "data_node_exists", "list_files_cache"}},
+		{"silent cache", func(s *mctest.Server, c *moolticute.Client) {
+			s.SilentFilesCache(true)
+			c.ProbeTimeout = 200 * time.Millisecond
+		},
+			moolticute.ErrAmbiguous, []string{"get_data_node", "data_node_exists", "list_files_cache"}},
+		{"interval past the deadline", func(_ *mctest.Server, c *moolticute.Client) {
+			c.ProbeTimeout = 200 * time.Millisecond
+			c.CacheInterval = 500 * time.Millisecond
+		}, moolticute.ErrAmbiguous, []string{"get_data_node", "data_node_exists", "list_files_cache"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, c, _ := newClient(t)
+			tt.setup(srv, c)
+			d, found, err := c.GetDataNode(ctx(t), svc)
+			if found || d != "" {
+				t.Fatalf("found %v %q", found, d)
+			}
+			if tt.want == nil && err != nil || tt.want != nil && !errors.Is(err, tt.want) {
+				t.Fatalf("got %v, want %v", err, tt.want)
+			}
+			if got := srv.Requests(); strings.Join(got, ",") != strings.Join(tt.reqs, ",") {
+				t.Fatalf("requests %v, want %v", got, tt.reqs)
+			}
+		})
+	}
+}
+
+// Right after the BLE connects, Moolticute lists the files it is still
+// fetching: the two lists must be a full interval apart.
+func TestProofOfAbsenceWaitsTheInterval(t *testing.T) {
+	srv, c, _ := newClient(t)
+	c.ProbeTimeout, c.CacheInterval = 0, 0
+	start := time.Now()
+	if _, found, err := c.GetDataNode(ctx(t), svc); err != nil || found {
+		t.Fatalf("found %v, err %v", found, err)
+	}
+	if d := time.Since(start); d < moolticute.DefaultCacheInterval {
+		t.Fatalf("proven after %v", d)
+	}
+
+	srv.SetNode(svc, "AAEC")
+	start = time.Now()
+	if _, found, err := c.GetDataNode(ctx(t), svc); err != nil || !found {
+		t.Fatalf("found %v, err %v", found, err)
+	}
+	if d := time.Since(start); d >= moolticute.DefaultCacheInterval {
+		t.Fatalf("present node read in %v", d)
+	}
+}
+
+// Once set_data_node is sent, only an explicit answer tells what happened.
+func TestSetOutcomeUnknown(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(*mctest.Server, *moolticute.Client)
+		want  error
+	}{
+		{"locked", func(s *mctest.Server, _ *moolticute.Client) { s.Preamble(mctest.StatusChanged("Locked")) }, moolticute.ErrNotReady},
+		{"unplugged", func(s *mctest.Server, _ *moolticute.Client) { s.UnplugOnRequest(true) }, moolticute.ErrNotReady},
+		{"connection lost", func(s *mctest.Server, _ *moolticute.Client) { s.HangUpOnRequest(true) }, moolticute.ErrUnreachable},
+		{"timeout", func(s *mctest.Server, c *moolticute.Client) { s.Silent(true); c.Timeout = 100 * time.Millisecond },
+			context.DeadlineExceeded},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, c, _ := newClient(t)
+			tt.setup(srv, c)
+			err := c.SetDataNode(ctx(t), svc, "AAEC")
+			var unknown *moolticute.WriteUnknownError
+			if !errors.As(err, &unknown) || !errors.Is(err, tt.want) {
+				t.Fatalf("got %v, want an unknown outcome and %v", err, tt.want)
+			}
+			if !strings.Contains(err.Error(), "mc-agent public -l") {
+				t.Fatalf("no hint to check: %v", err)
+			}
+		})
+	}
+}
+
+func TestSetOutcomeKnown(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(*mctest.Server)
+	}{
+		{"refused", func(s *mctest.Server) { s.Refuse(true) }},
+		{"failed without message", func(s *mctest.Server) { s.FailWith("") }},
+		{"locked before sending", func(s *mctest.Server) { s.SetStatus("Locked") }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, c, _ := newClient(t)
+			tt.setup(srv)
+			err := c.SetDataNode(ctx(t), svc, "AAEC")
+			var unknown *moolticute.WriteUnknownError
+			if err == nil || errors.As(err, &unknown) {
+				t.Fatalf("got %v", err)
+			}
+		})
+	}
+}
+
+func TestReadLimit(t *testing.T) {
+	big := func(n int) string {
+		return `{"msg":"param_changed","data":{"x":"` + strings.Repeat("a", n) + `"}}`
+	}
+	srv, c, _ := newClient(t)
+	srv.SetNode(svc, "AAEC")
+	srv.Preamble(big(3 << 20))
+	if d, found, err := c.GetDataNode(ctx(t), svc); err != nil || !found || d != "AAEC" {
+		t.Fatalf("3 MiB message: got %q %v %v", d, found, err)
+	}
+	srv.Preamble(big(5 << 20))
+	if _, found, err := c.GetDataNode(ctx(t), svc); !errors.Is(err, moolticute.ErrUnreachable) || found {
+		t.Fatalf("5 MiB message: found %v, err %v", found, err)
 	}
 }
