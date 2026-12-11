@@ -1,0 +1,28 @@
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - errcheck
+    - govet
+    - staticcheck
+    - ineffassign
+    - unused
+    - gosec
+    - misspell
+  exclusions:
+    presets:
+      - std-error-handling
+    rules:
+      # Pageant IPC is raw Win32: uintptr/unsafe conversions are the API.
+      - linters: [gosec]
+        path: _windows\.go$
+        text: "G103|G115"
+      # Tests write fixtures and run the built binary with test-controlled paths.
+      - linters: [gosec]
+        path: _test\.go$
+        text: "G204|G301|G304|G306"
+
+formatters:
+  enable:
+    - gofmt

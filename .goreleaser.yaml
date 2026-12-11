@@ -1,0 +1,73 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+version: 2
+project_name: mc-agent
+
+before:
+  hooks:
+    # Version baked into the Windows resources; the generated .syso files are
+    # committed so that a plain `go build` keeps the icon.
+    - go run github.com/tc-hib/go-winres@v0.3.3 make --arch amd64,arm64 --out rsrc --file-version {{ .Version }} --product-version {{ .Version }}
+
+builds:
+  - id: mc-agent
+    main: .
+    binary: mc-agent
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    overrides:
+      # An override replaces the whole ldflags list. windowsgui drops the console:
+      # the Windows binary is a background agent.
+      - goos: windows
+        goarch: amd64
+        ldflags:
+          - -s -w -X main.version={{ .Version }} -H windowsgui
+      - goos: windows
+        goarch: arm64
+        ldflags:
+          - -s -w -X main.version={{ .Version }} -H windowsgui
+
+universal_binaries:
+  - ids: [mc-agent]
+    replace: false
+
+archives:
+  # Raw assets with stable names (no version), reachable through
+  # releases/latest/download/<asset>.
+  - id: raw
+    formats: [binary]
+    name_template: >-
+      {{ .ProjectName }}-{{ if eq .Os "darwin" }}macos{{ else }}{{ .Os }}{{ end }}-{{ if eq .Arch "all" }}universal{{ else }}{{ .Arch }}{{ end }}
+  - id: packed
+    formats: [tar.gz]
+    name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_{{ if eq .Os "darwin" }}macos{{ else }}{{ .Os }}{{ end }}_{{ if eq .Arch "all" }}universal{{ else }}{{ .Arch }}{{ end }}
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - LICENSE
+      - README.md
+      - docs/**
+      - init/**
+      - contrib/**
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^ci:"
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
