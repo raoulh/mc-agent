@@ -1,3 +1,4 @@
+# shellcheck shell=sh
 # Starts mc-agent once and points SSH_AUTH_SOCK at it. Source it from
 # ~/.bashrc, ~/.zshrc or ~/.bash_profile; sourcing it again changes nothing.
 #
@@ -14,6 +15,7 @@ if command -v mc-agent >/dev/null 2>&1; then
         esac
     fi
     # mc-agent does not create the parent of the socket.
+    # shellcheck disable=SC2174
     [ -d "${MC_AGENT_SOCK%/*}" ] || mkdir -p -m 700 "${MC_AGENT_SOCK%/*}" 2>/dev/null
     # sh splits MC_AGENT_ARGS into words; zsh would pass it as one argument.
     # shellcheck disable=SC2016
