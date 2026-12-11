@@ -152,7 +152,7 @@ func TestCLIPrivateSelectsUsableKey(t *testing.T) {
 
 func TestCLIDeleteAll(t *testing.T) {
 	srv := device(t, "all")
-	_, errOut, code := run(t, "-m", srv.URL(), "delete", "--all")
+	_, errOut, code := run(t, "-m", srv.URL(), "delete", "--yes", "--all")
 	if code != 0 {
 		t.Fatalf("exit %d, stderr %q", code, errOut)
 	}

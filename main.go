@@ -117,18 +117,23 @@ func main() {
 
 	app.Command("delete", "Remove and delete a key from the device", func(cmd *cli.Cmd) {
 		var (
-			keyNumber = cmd.IntArg("KEYNUM", 0, "Select which key to delete")
+			keyNumber = cmd.IntArg("KEYNUM", 0, "Select which key to delete, -1 for all")
 			allKeys   = cmd.BoolOpt("a all", false, "Remove all keys")
+			yes       = cmd.BoolOpt("y yes", false, "Remove all keys without asking for a confirmation")
 		)
 
-		cmd.Spec = "KEYNUM | --all"
+		cmd.Spec = "[--yes] (KEYNUM | --all)"
 
 		cmd.Action = func() {
 			setupLogger()
 			if *allKeys {
 				*keyNumber = -1
 			}
-			fail(delKeysCommand(os.Stdout, os.Stderr, newClient(false), *keyNumber))
+			opts := delOpts{yes: *yes}
+			if haveTerminal() {
+				opts.confirm = askTerminal
+			}
+			fail(delKeysCommand(os.Stdout, os.Stderr, newClient(false), *keyNumber, opts))
 		}
 	})
 

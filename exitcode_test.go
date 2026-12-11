@@ -55,7 +55,7 @@ func TestCLIExitCodes(t *testing.T) {
 		{"cli add refused", "empty", refused, []string{"cli", "-c", "add", "--key", ed25519Key}, exitRefused, jsonErr, false, ""},
 		{"delete on Mini", "", mini, []string{"delete", "0"}, exitRefused, "", false, "Failed to delete key"},
 		{"cli delete on Mini", "", mini, []string{"cli", "-c", "delete", "--num", "0"}, exitRefused, jsonErr, false, ""},
-		{"delete --all locked", "all", locked, []string{"delete", "--all"}, exitNotReady, "", false, "Failed to delete key"},
+		{"delete --all locked", "all", locked, []string{"delete", "--yes", "--all"}, exitNotReady, "", false, "Failed to delete key"},
 		{"unknown cli action", "all", nil, []string{"cli", "-c", "bogus"}, exitUsage, jsonErr, false, ""},
 		{"unknown option", "all", nil, []string{"public", "--bogus"}, exitUsage, "", false, ""},
 	} {
