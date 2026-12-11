@@ -1,0 +1,33 @@
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - errcheck
+    - govet
+    - staticcheck
+    - ineffassign
+    - unused
+    - gosec
+    - misspell
+  exclusions:
+    presets:
+      - std-error-handling
+    rules:
+      # Pageant IPC is raw Win32: uintptr/unsafe conversions are the API.
+      - linters: [gosec]
+        path: _windows\.go$
+        text: "G103|G115"
+      # CLI errors are printed verbatim to users and to the Moolticute GUI:
+      # their wording predates the linter and is kept.
+      - linters: [staticcheck]
+        path: ^cli\.go$
+        text: "ST1005"
+      # Tests write fixtures and run the built binary with test-controlled paths.
+      - linters: [gosec]
+        path: _test\.go$
+        text: "G204|G301|G304|G306|G703"
+
+formatters:
+  enable:
+    - gofmt

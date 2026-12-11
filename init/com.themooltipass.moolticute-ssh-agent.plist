@@ -6,18 +6,25 @@
     <string>com.themooltipass.moolticute-ssh-agent</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/Applications/Moolticute.app/Contents/MacOS/cli/mc-agent</string>
+        <string>/Users/{{ user }}/.local/bin/mc-agent</string>
         <string>--no-fork</string>
         <string>--address</string>
-        <string>/Users/{{ user }}/Library/Application Support/moolticute-ssh-agent.socket</string>
+        <string>/Users/{{ user }}/Library/Caches/moolticute-ssh-agent.socket</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
     <key>StandardOutPath</key>
-    <string>/Users/{{ user }}/Library/Logs/moolticute-ssh-agent.stdout.log</string>
+    <string>/dev/null</string>
     <key>StandardErrorPath</key>
-    <string>/Users/{{ user }}/Library/Logs/moolticute-ssh-agent.stderr.log</string>
+    <string>/Users/{{ user }}/Library/Logs/moolticute-ssh-agent.log</string>
 </dict>
 </plist>

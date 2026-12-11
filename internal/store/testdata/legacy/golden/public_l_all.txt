@@ -1,0 +1,7 @@
+[0]: SHA256:RH46xw9HX7nuwf3BxMsYgOTId8F8FLlEB77ISi89Tn4 alice@example.com (ssh-rsa)
+[1]: SHA256:p4qYaRhCu2RSLobYsz44ozH7ZZbuPEtjaBFNODCzAW4 legacy key with spaces (ssh-rsa)
+[2]: SHA256:r2LNceSV9tMLxHLP+rVERGbOAfmGGD5NyHdAAzfq7Bk légacy clé ✓ (ecdsa-sha2-nistp256)
+[3]: SHA256:2/9XWH2hs6uDryWoGKoots13qA1ueBdaL99i2f34DdU work-laptop (ecdsa-sha2-nistp384)
+[4]: SHA256:gHMjbslerBWdXNalrC1gxHfOZlUoAcZI9lkQPWvzAhQ  (ecdsa-sha2-nistp521)
+[5]: SHA256:hJ9iKNbCK9Xy8bYrmk6rji6ze5h1MUOkHTac1CzAFVA ed25519 test key 2026 (ssh-ed25519)
+[6]: SHA256:KSP8henLe4IfeL5Yme0mfnQ4Kr7yM3dXlbMa2Rj0vzk dsa legacy key (ssh-dss)
