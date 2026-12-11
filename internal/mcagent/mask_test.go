@@ -290,10 +290,15 @@ func TestServeBoundsConnections(t *testing.T) {
 		go func() { c.done <- a.Serve(c2) }()
 		return c
 	}
+	closeConn := func(c conn) {
+		_ = c.client.Close()
+		if err := <-c.done; !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrClosedPipe) {
+			t.Errorf("Serve after the client closed: %v", err)
+		}
+	}
 	defer func() {
 		for _, c := range conns {
-			_ = c.client.Close()
-			<-c.done
+			closeConn(c)
 		}
 	}()
 	for range maxConns {
@@ -310,8 +315,7 @@ func TestServeBoundsConnections(t *testing.T) {
 	}
 
 	// A slot freed by a closed connection is reused.
-	_ = conns[0].client.Close()
-	<-conns[0].done
+	closeConn(conns[0])
 	conns[0] = open()
 	waitFor(t, "the freed slot reused", func() bool { return len(a.conns) == maxConns })
 	keys, err := agent.NewClient(conns[0].client).List()
