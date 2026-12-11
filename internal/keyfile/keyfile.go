@@ -18,6 +18,8 @@ import (
 	"strings"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/raoulh/mc-agent/internal/store"
 )
 
 const opensshMagic = "openssh-key-v1\x00"
@@ -32,6 +34,12 @@ type dsaKeyFormat struct {
 // container, or from pubData (the matching .pub file, may be nil) otherwise.
 func Parse(data, pubData []byte) (priv any, comment string, err error) {
 	block, _ := pem.Decode(data)
+	if block != nil && block.Type == "OPENSSH PRIVATE KEY" {
+		// x/crypto only says "unhandled key type" for these.
+		if typ := opensshKeyType(block.Bytes); store.IsSecurityKey(typ) {
+			return nil, "", fmt.Errorf("%s: %w", typ, store.ErrSecurityKey)
+		}
+	}
 	if block != nil && block.Type == "DSA PRIVATE KEY" {
 		priv, err = parseDSA(block.Bytes)
 	} else {
@@ -51,11 +59,11 @@ func Parse(data, pubData []byte) (priv any, comment string, err error) {
 
 // Load reads path and, for the comment, path+".pub" when it exists.
 func Load(path string) (priv any, comment string, err error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // the user names the key file to import
 	if err != nil {
 		return nil, "", err
 	}
-	pubData, _ := os.ReadFile(path + ".pub")
+	pubData, _ := os.ReadFile(path + ".pub") //nolint:gosec // same file, .pub suffix
 	return Parse(data, pubData)
 }
 
@@ -80,29 +88,51 @@ func parseDSA(der []byte) (*dsa.PrivateKey, error) {
 // Number of string/mpint fields before the comment in the private section of
 // an OpenSSH key, per key type.
 var privateFields = map[string]int{
-	ssh.KeyAlgoRSA:         6,
-	ssh.InsecureKeyAlgoDSA: 5,
-	ssh.KeyAlgoECDSA256:    3,
-	ssh.KeyAlgoECDSA384:    3,
-	ssh.KeyAlgoECDSA521:    3,
-	ssh.KeyAlgoED25519:     2,
+	ssh.KeyAlgoRSA:            6,
+	ssh.InsecureKeyAlgoDSA:    5, //nolint:staticcheck // DSA key files are still read
+	ssh.KeyAlgoECDSA256:       3,
+	ssh.KeyAlgoECDSA384:       3,
+	ssh.KeyAlgoECDSA521:       3,
+	ssh.KeyAlgoED25519:        2,
+	ssh.KeyAlgoMLDSA44Ed25519: 2,
 }
 
-func opensshComment(b []byte) string {
+type opensshContainer struct {
+	CipherName   string
+	KdfName      string
+	KdfOpts      string
+	NumKeys      uint32
+	PubKey       []byte
+	PrivKeyBlock []byte
+	Rest         []byte `ssh:"rest"`
+}
+
+func parseContainer(b []byte) (opensshContainer, bool) {
+	var w opensshContainer
 	rest, ok := bytes.CutPrefix(b, []byte(opensshMagic))
+	if !ok {
+		return w, false
+	}
+	return w, ssh.Unmarshal(rest, &w) == nil
+}
+
+// opensshKeyType reads the key type from the public key of the container,
+// which is not encrypted.
+func opensshKeyType(b []byte) string {
+	w, ok := parseContainer(b)
 	if !ok {
 		return ""
 	}
-	var w struct {
-		CipherName   string
-		KdfName      string
-		KdfOpts      string
-		NumKeys      uint32
-		PubKey       []byte
-		PrivKeyBlock []byte
-		Rest         []byte `ssh:"rest"`
+	typ, _, ok := readString(w.PubKey)
+	if !ok {
+		return ""
 	}
-	if err := ssh.Unmarshal(rest, &w); err != nil || w.CipherName != "none" {
+	return string(typ)
+}
+
+func opensshComment(b []byte) string {
+	w, ok := parseContainer(b)
+	if !ok || w.CipherName != "none" {
 		return ""
 	}
 	var pk struct {
@@ -137,7 +167,7 @@ func readString(b []byte) (s, rest []byte, ok bool) {
 		return nil, nil, false
 	}
 	n := uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
-	if uint64(n) > uint64(len(b)-4) {
+	if uint64(n) > uint64(len(b)-4) { //nolint:gosec // len(b) >= 4 is checked above
 		return nil, nil, false
 	}
 	return b[4 : 4+n], b[4+n:], true
@@ -154,7 +184,8 @@ func pubComment(data []byte) string {
 	return fields[2]
 }
 
-// PEM exports a private key in the layout earlier versions printed.
+// PEM exports a private key in the layout earlier versions printed, or in the
+// OpenSSH format for key types they did not know.
 func PEM(priv any, comment string) (*pem.Block, error) {
 	switch k := priv.(type) {
 	case *rsa.PrivateKey:
@@ -178,6 +209,11 @@ func PEM(priv any, comment string) (*pem.Block, error) {
 			return nil, errors.New("nil ed25519 key")
 		}
 		return ed25519PEM(*k, comment)
+	case *ssh.CompositePrivateKey:
+		if k == nil {
+			return nil, errors.New("nil composite key")
+		}
+		return ssh.MarshalPrivateKey(k, comment)
 	}
 	return nil, fmt.Errorf("unsupported key type %T", priv)
 }
