@@ -122,7 +122,7 @@ func listKeys(node store.Node) ([]jsonKey, error) {
 }
 
 func marshalJSON(keys []jsonKey) string {
-	j, _ := json.Marshal(keys)
+	j, _ := json.Marshal(keys) //nolint:gosec // G117: the GUI reads the private keys from this JSON
 	return string(j)
 }
 
@@ -267,12 +267,12 @@ func addKeys(node store.Node, filenames []string) (keyList, error) {
 	var keys []newKey
 
 	for _, f := range filenames {
-		data, err := os.ReadFile(f)
+		data, err := os.ReadFile(f) //nolint:gosec // the user names the key files to add
 		if err != nil {
 			errs.collect(fmt.Errorf("[%s] Failed to read file, %w", f, err))
 			continue
 		}
-		pubData, _ := os.ReadFile(f + ".pub")
+		pubData, _ := os.ReadFile(f + ".pub") //nolint:gosec // same file, .pub suffix
 		priv, comment, err := keyfile.Parse(data, pubData)
 		if err != nil {
 			errs.collect(fmt.Errorf("[%s] Failed to parse, %w", f, err))
@@ -307,7 +307,7 @@ func addKeys(node store.Node, filenames []string) (keyList, error) {
 		return nil, errs
 	}
 
-	added := false
+	added, postQuantum := false, false
 	for _, k := range keys {
 		present := false
 		for _, e := range l.usable() {
@@ -325,8 +325,10 @@ func addKeys(node store.Node, filenames []string) (keyList, error) {
 			errs.collect(fmt.Errorf("[%s] Failed to parse, %w", k.filename, err))
 			continue
 		}
-		l = append(l, store.ParseEntry(blob))
+		e := store.ParseEntry(blob)
+		l = append(l, e)
 		added = true
+		postQuantum = postQuantum || store.IsPostQuantum(e.Type)
 	}
 
 	if !added {
@@ -336,6 +338,9 @@ func addKeys(node store.Node, filenames []string) (keyList, error) {
 
 	if err := store.Save(context.Background(), node, l); err != nil {
 		errs.collect(fmt.Errorf("Failed to send keys to device, %w", err))
+	} else if postQuantum {
+		// stderr: in cli mode stdout is the JSON read by the GUI.
+		fmt.Fprintln(os.Stderr, store.PostQuantumWarning)
 	}
 	if len(errs) > 0 {
 		return l, errs
