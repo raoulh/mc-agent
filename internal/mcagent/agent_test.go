@@ -17,6 +17,7 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 
+	"github.com/raoulh/mc-agent/internal/moolticute"
 	"github.com/raoulh/mc-agent/internal/store"
 )
 
@@ -30,6 +31,9 @@ type memNode struct {
 	setErr error
 	gets   int
 	sets   int
+	// hold, when set, blocks SetDataNode until it is closed, like a prompt
+	// on the device.
+	hold chan struct{}
 }
 
 func (m *memNode) GetDataNode(context.Context, string) (string, bool, error) {
@@ -40,6 +44,12 @@ func (m *memNode) GetDataNode(context.Context, string) (string, bool, error) {
 }
 
 func (m *memNode) SetDataNode(_ context.Context, _ string, d string) error {
+	m.mu.Lock()
+	hold := m.hold
+	m.mu.Unlock()
+	if hold != nil {
+		<-hold
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.sets++
@@ -263,14 +273,108 @@ func TestAddWriteFailure(t *testing.T) {
 }
 
 func TestAddRejectsConstraints(t *testing.T) {
+	tests := map[string]agent.AddedKey{
+		"lifetime": {LifetimeSecs: 60},
+		"confirm":  {ConfirmBeforeUse: true},
+		"extension": {ConstraintExtensions: []agent.ConstraintExtension{
+			{ExtensionName: "restrict-destination-v00@openssh.com", ExtensionDetails: []byte{0, 0, 0, 0}},
+		}},
+	}
+	for name, key := range tests {
+		t.Run(name, func(t *testing.T) {
+			n := &memNode{}
+			_, c := newAgent(t, n, time.Hour)
+			_, key.PrivateKey, _ = ed25519.GenerateKey(rand.Reader)
+			if err := c.Add(key); err == nil {
+				t.Fatal("constraint accepted")
+			}
+			if _, gets, sets := n.snapshot(); gets != 0 || sets != 0 {
+				t.Fatalf("device used for a rejected key: %d reads, %d writes", gets, sets)
+			}
+		})
+	}
+}
+
+// A key added from the command line while the agent holds the keys in memory
+// must survive an addition through the agent.
+func TestAddKeepsExternalChanges(t *testing.T) {
 	n := &memNode{}
 	_, c := newAgent(t, n, time.Hour)
+	_, first, _ := ed25519.GenerateKey(rand.Reader)
+	if err := c.Add(agent.AddedKey{PrivateKey: first}); err != nil {
+		t.Fatal(err)
+	}
+	external := fixtureNode(t, "all.b64")
+	n.mu.Lock()
+	n.data = external.data
+	n.mu.Unlock()
+	_, second, _ := ed25519.GenerateKey(rand.Reader)
+	if err := c.Add(agent.AddedKey{PrivateKey: second}); err != nil {
+		t.Fatal(err)
+	}
+	data, _, _ := n.snapshot()
+	before, after := blobs(t, external.data), blobs(t, data)
+	if len(after) != len(before)+1 {
+		t.Fatalf("%d blobs, want %d", len(after), len(before)+1)
+	}
+	for i := range before {
+		if !bytes.Equal(before[i], after[i]) {
+			t.Fatalf("blob %d changed", i)
+		}
+	}
+	keys, err := c.List()
+	if err != nil || len(keys) != 7 {
+		t.Fatalf("%d keys in memory, want 7 (%v)", len(keys), err)
+	}
+}
+
+func TestAddAmbiguousDeviceWarns(t *testing.T) {
+	n := &memNode{getErr: fmt.Errorf("%w: mini", moolticute.ErrAmbiguous)}
+	warn, c := newWarnAgent(t, n)
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
-	if err := c.Add(agent.AddedKey{PrivateKey: priv, ConfirmBeforeUse: true}); err == nil {
-		t.Fatal("confirm constraint accepted")
+	if err := c.Add(agent.AddedKey{PrivateKey: priv}); err == nil {
+		t.Fatal("key added to a device that may hold keys")
 	}
 	if _, _, sets := n.snapshot(); sets != 0 {
-		t.Fatal("rejected key written to the device")
+		t.Fatal("device overwritten")
+	}
+	if !strings.Contains(warn.String(), "mc-agent add --init") {
+		t.Fatalf("warning %q", warn.String())
+	}
+}
+
+// Keys in memory stay usable while another request waits on the device.
+func TestListDuringDevicePrompt(t *testing.T) {
+	n := fixtureNode(t, "all.b64")
+	a, c := newAgent(t, n, time.Hour)
+	if _, err := c.List(); err != nil {
+		t.Fatal(err)
+	}
+	hold := make(chan struct{})
+	n.mu.Lock()
+	n.hold = hold
+	n.mu.Unlock()
+	added := make(chan error, 1)
+	go func() {
+		_, priv, _ := ed25519.GenerateKey(rand.Reader)
+		added <- a.Add(agent.AddedKey{PrivateKey: priv})
+	}()
+	for {
+		a.mu.Lock()
+		busy := a.busy
+		a.mu.Unlock()
+		if busy > 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	keys, err := c.List()
+	if err != nil || len(keys) != 6 {
+		t.Fatalf("got %d keys, %v", len(keys), err)
+	}
+	close(hold)
+	if err := <-added; err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -294,7 +398,7 @@ func TestRemoveIsLocal(t *testing.T) {
 	}
 }
 
-func TestRemoveAllErasesDevice(t *testing.T) {
+func TestRemoveAllIsLocal(t *testing.T) {
 	n := fixtureNode(t, "all.b64")
 	_, c := newAgent(t, n, time.Hour)
 	if _, err := c.List(); err != nil {
@@ -303,30 +407,11 @@ func TestRemoveAllErasesDevice(t *testing.T) {
 	if err := c.RemoveAll(); err != nil {
 		t.Fatal(err)
 	}
-	empty, err := os.ReadFile(nodeDir + "empty.b64")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if data, _, _ := n.snapshot(); data != strings.TrimSpace(string(empty)) {
-		t.Fatal("device not emptied")
-	}
 	if keys, _ := c.List(); len(keys) != 0 {
 		t.Fatal("keys left in memory")
 	}
-}
-
-func TestRemoveAllWriteFailureKeepsKeys(t *testing.T) {
-	n := fixtureNode(t, "all.b64")
-	_, c := newAgent(t, n, time.Hour)
-	before, _ := c.List()
-	n.mu.Lock()
-	n.setErr = errors.New("user refused")
-	n.mu.Unlock()
-	if err := c.RemoveAll(); err == nil {
-		t.Fatal("write failure not reported")
-	}
-	if after, _ := c.List(); len(after) != len(before) {
-		t.Fatal("keys forgotten although the device kept them")
+	if _, gets, sets := n.snapshot(); gets != 1 || sets != 0 {
+		t.Fatalf("%d reads, %d writes, want 1 and 0", gets, sets)
 	}
 }
 
@@ -360,16 +445,46 @@ func TestKeysExpire(t *testing.T) {
 func TestStaleTimerIgnored(t *testing.T) {
 	a := New(fixtureNode(t, "all.b64"), time.Hour)
 	defer a.Close()
-	_ = a.begin()
+	a.start()
+	_ = a.ensureLoaded()
+	a.done()
+	a.mu.Lock()
 	stale := a.gen
 	a.mu.Unlock()
-	_ = a.begin()
-	a.mu.Unlock()
+	a.start()
+	a.done()
 	a.expire(stale)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if !a.loaded {
 		t.Fatal("a superseded timer cleared the keys")
+	}
+}
+
+// The timer starts when a request ends: a long prompt is not inactivity.
+func TestNoExpiryDuringRequest(t *testing.T) {
+	a := New(fixtureNode(t, "all.b64"), time.Hour)
+	defer a.Close()
+	a.start()
+	_ = a.ensureLoaded()
+	a.mu.Lock()
+	gen, timer := a.gen, a.timer
+	a.mu.Unlock()
+	if timer != nil {
+		t.Fatal("timer armed before the request ended")
+	}
+	a.expire(gen)
+	a.mu.Lock()
+	loaded := a.loaded
+	a.mu.Unlock()
+	if !loaded {
+		t.Fatal("keys forgotten during a request")
+	}
+	a.done()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.timer == nil {
+		t.Fatal("timer not armed after the request")
 	}
 }
 
