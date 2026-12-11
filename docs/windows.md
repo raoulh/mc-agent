@@ -23,6 +23,13 @@ WinSCP, FileZilla, KeePass...). Nothing to configure on the client.
   request: 8 KiB with old PuTTY versions, 256 KiB with recent ones. If the reply
   to "list keys" does not fit, mc-agent answers with a failure and logs a message
   that recommends the named pipe. Post-quantum keys are the usual cause.
+- Pageant requests are answered one at a time, as in PuTTY's Pageant: while the
+  device waits for a confirmation, other Pageant clients wait too. The named
+  pipe serves its clients independently.
+- The security model is PuTTY's. mc-agent only answers a request whose shared
+  memory belongs to the current user (or, in an elevated process, to the
+  Administrators group). Any process of the same session can find the window
+  and send requests, as with PuTTY.
 
 ## OpenSSH named pipe
 
