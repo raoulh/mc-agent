@@ -98,6 +98,8 @@ ssh-add -l
 ```
 
 The parent directory of `--address` must exist; mc-agent does not create it.
+The path may contain spaces (the printed commands quote it), but not `'`, `!`,
+a newline or another control character: mc-agent refuses it with exit code 2.
 Without `--address`, mc-agent creates a private directory
 `/tmp/moolticute-ssh-agent*` for its socket and removes it on exit.
 
@@ -105,6 +107,13 @@ If an agent already answers on the address, mc-agent reuses it and only prints
 the variables, so the command is safe to run from every shell. A socket left by
 a dead agent is replaced. A path that is not a socket, or a socket that is not
 served by an agent, is an error and is never deleted.
+
+mc-agent only reuses or replaces a socket that you own and that only you can
+open (no group or other permission bits), served by a process of your user. A
+symbolic link, a socket of another user, a socket with a wider mode or one
+served by another user's process is an error (exit code 1), never reused nor
+deleted: another user could otherwise set a socket that answers like an agent
+and receive your keys.
 
 Options:
 
@@ -121,9 +130,17 @@ Options:
 | `--version`            | Print the version.                                                     |
 
 Security: the socket is created with mode 0600, so only your user can connect to
-it; a directory created by mc-agent is 0700. Concurrent starts are serialized
-with a lock, so two shells opening at once do not start two agents. On SIGINT,
-SIGTERM and SIGHUP the agent removes its socket before exiting.
+it; a directory created by mc-agent is 0700. The agent also checks the uid of
+each client (`SO_PEERCRED` on Linux, `LOCAL_PEERCRED` on macOS) and closes the
+connection of any user other than yours and root. Concurrent starts are
+serialized with a lock on the parent directory, so two shells opening at once do
+not start two agents; a start gives up with an error after waiting 5 seconds for
+the lock. `--log-file` refuses a symbolic link, a file that is not a regular
+file and a file of another user, and narrows the mode of an existing file to
+0600. `-k` checks that the process is mc-agent before signalling it; on Linux
+the check and the signal go through a pidfd, so a pid reused in between is
+never hit. On SIGINT, SIGTERM and SIGHUP the agent removes its socket before
+exiting.
 
 ### Start it from your shell profile
 
