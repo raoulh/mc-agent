@@ -137,6 +137,9 @@ jobs:
         env:
           GOTOOLCHAIN: auto
         run: |
+          # The checkout is not owned by the container's root: git refuses it,
+          # and go build then fails to stamp the VCS state.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           go test -tags e2e -count=1 -v ./... | tee "$RUNNER_TEMP/e2e.log"
           grep -q -e '--- PASS: TestE2EPostQuantumKey' "$RUNNER_TEMP/e2e.log" || {
             echo "::error::TestE2EPostQuantumKey did not run"
