@@ -4,5 +4,5 @@ package main
 
 import "net"
 
-// peerPID is unknown here: SSH_AGENT_PID is then left out of the output.
-func peerPID(*net.UnixConn) int { return 0 }
+// No peer credential API is wired here: only the owner and mode of the socket file protect it.
+func peerCred(*net.UnixConn) (peer, error) { return peer{}, errNoPeerCred }
