@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/raoulh/mc-agent/internal/store"
 )
@@ -200,5 +201,41 @@ func TestEncryptedDSAPEM(t *testing.T) {
 	f = &fakeAsk{answers: []string{"a", "b", "c"}}
 	if _, _, err := ParseWith("dsa", encData, nil, f.ask); !errors.Is(err, ErrBadPassphrase) {
 		t.Fatalf("err %v", err)
+	}
+}
+
+func TestOnInterruptStop(t *testing.T) {
+	called := make(chan struct{}, 1)
+	stop := onInterrupt(func() { called <- struct{}{} })
+	returned := make(chan struct{})
+	go func() {
+		stop()
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stop does not return: the watcher is still running")
+	}
+	if len(called) != 0 {
+		t.Error("handler called without an interrupt")
+	}
+}
+
+func TestOnInterruptRunsHandler(t *testing.T) {
+	called := make(chan struct{})
+	stop := onInterrupt(func() { close(called) })
+	defer stop()
+	self, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := self.Signal(os.Interrupt); err != nil {
+		t.Skipf("cannot interrupt the test process: %v", err)
+	}
+	select {
+	case <-called:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler not called on interrupt")
 	}
 }

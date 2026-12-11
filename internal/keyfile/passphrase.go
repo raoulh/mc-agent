@@ -71,16 +71,11 @@ func terminalAsk(prompt string) ([]byte, error) {
 	// ReadPassword leaves ISIG on: Ctrl-C would kill the process with the
 	// terminal still in no-echo mode.
 	if state, err := term.GetState(fd); err == nil {
-		sig := make(chan os.Signal, 1)
-		signal.Notify(sig, os.Interrupt)
-		defer signal.Stop(sig)
-		go func() {
-			if _, ok := <-sig; ok {
-				_ = term.Restore(fd, state)
-				_, _ = fmt.Fprintln(out)
-				os.Exit(130)
-			}
-		}()
+		defer onInterrupt(func() {
+			_ = term.Restore(fd, state)
+			_, _ = fmt.Fprintln(out)
+			os.Exit(130)
+		})()
 	}
 
 	if _, err := fmt.Fprint(out, prompt); err != nil {
@@ -89,6 +84,27 @@ func terminalAsk(prompt string) ([]byte, error) {
 	pass, err := term.ReadPassword(fd)
 	_, _ = fmt.Fprintln(out)
 	return pass, err
+}
+
+// onInterrupt runs f on the first interrupt until stop is called. stop waits
+// for the watcher to exit, so prompting many times leaks no goroutine.
+func onInterrupt(f func()) (stop func()) {
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt)
+	done, exited := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(exited)
+		select {
+		case <-sig:
+			f()
+		case <-done:
+		}
+	}()
+	return func() {
+		signal.Stop(sig)
+		close(done)
+		<-exited
+	}
 }
 
 func isBadPassphrase(err error) bool {
