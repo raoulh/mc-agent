@@ -1,0 +1,2 @@
+# Fixtures and goldens are compared byte for byte: no CRLF on Windows checkouts.
+**/testdata/** -text
