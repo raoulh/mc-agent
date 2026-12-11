@@ -141,9 +141,10 @@ one second, and only when the node looks missing.
 
 Known limits: a fetch that waits behind other device jobs for more than a
 second, or that fails half way, leaves the same partial list twice and is never
-pushed. The probe then trusts `data_node_exists`, which answers from that same
-list. The classic Mini has no reliable `data_node_exists`: a failed read is
-always ambiguous there.
+pushed. The probe then rests on `data_node_exists` alone: a device command
+(`CHECK_DATA_FILE`) that also answers false when it fails, so a wrong answer
+needs that failure on top of the stalled fetch. The classic Mini has no
+reliable `data_node_exists`: a failed read is always ambiguous there.
 
 ## Adding a key type
 
