@@ -260,9 +260,18 @@ func mustRead(t *testing.T, path string) []byte {
 }
 
 // ssh-add loads key-cert.pub next to the key: the agent then holds the
-// certificate, and sshd trusts the CA instead of the key. The certificate
-// has no expiry: for a limited one ssh-add sets a lifetime, which is refused.
+// certificate, and sshd trusts the CA instead of the key. For a certificate
+// with a limited validity, ssh-add also sends a lifetime that covers it.
 func TestE2ECertificate(t *testing.T) {
+	for _, c := range []struct{ name, validity string }{
+		{"no expiry", ""},
+		{"one hour", "+1h"},
+	} {
+		t.Run(c.name, func(t *testing.T) { testE2ECertificate(t, c.validity) })
+	}
+}
+
+func testE2ECertificate(t *testing.T, validity string) {
 	dir := t.TempDir()
 	key := newClassicKey(t, dir, "ed25519")
 	env := os.Environ()
@@ -272,7 +281,11 @@ func TestE2ECertificate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sshTool(t, env, "", "ssh-keygen", "-q", "-s", ca, "-I", "e2e-cert", "-n", u.Username, key.path+".pub")
+	sign := []string{"-q", "-s", ca, "-I", "e2e-cert", "-n", u.Username}
+	if validity != "" {
+		sign = append(sign, "-V", validity)
+	}
+	sshTool(t, env, "", "ssh-keygen", append(sign, key.path+".pub")...)
 	certPath := key.path + "-cert.pub"
 	certData, err := os.ReadFile(certPath)
 	if err != nil {
