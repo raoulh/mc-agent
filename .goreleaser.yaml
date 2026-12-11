@@ -61,6 +61,10 @@ archives:
 checksum:
   name_template: checksums.txt
 
+# A -rc tag is published as a pre-release, which /releases/latest skips.
+release:
+  prerelease: auto
+
 changelog:
   sort: asc
   filters:
