@@ -229,3 +229,19 @@ func TestCLIVersion(t *testing.T) {
 		t.Errorf("--version talked to Moolticute: %d requests", n)
 	}
 }
+
+// Progress lines would corrupt the output of every command but cli.
+func TestProgressOnlyInCLIMode(t *testing.T) {
+	srv := device(t, "all")
+	srv.Preamble(mctest.Progress("working"))
+
+	out, _, code := run(t, "-m", srv.URL(), "-p", "public", "-l")
+	if code != 0 || strings.Contains(out, "progress") {
+		t.Errorf("public: exit %d, stdout %q", code, out)
+	}
+	out, _, code = run(t, "-m", srv.URL(), "-p", "cli", "-c", "list")
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	if code != 0 || len(lines) < 2 || !strings.Contains(lines[0], `"progress"`) || !strings.HasPrefix(lines[len(lines)-1], `[{"PublicKey"`) {
+		t.Errorf("cli: exit %d, stdout %q", code, out)
+	}
+}
