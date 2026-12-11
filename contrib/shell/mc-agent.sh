@@ -15,6 +15,7 @@ if command -v mc-agent >/dev/null 2>&1; then
     fi
     # mc-agent does not create the parent of the socket.
     [ -d "${MC_AGENT_SOCK%/*}" ] || mkdir -p -m 700 "${MC_AGENT_SOCK%/*}" 2>/dev/null
-    # shellcheck disable=SC2086
-    eval "$(mc-agent --address "$MC_AGENT_SOCK" -s ${MC_AGENT_ARGS:-} 2>/dev/null)" >/dev/null 2>&1
+    # sh splits MC_AGENT_ARGS into words; zsh would pass it as one argument.
+    # shellcheck disable=SC2016
+    eval "$(sh -c 'exec mc-agent --address "$1" -s $2' sh "$MC_AGENT_SOCK" "${MC_AGENT_ARGS:-}" 2>/dev/null)" >/dev/null 2>&1
 fi

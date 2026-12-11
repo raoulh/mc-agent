@@ -8,17 +8,28 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// peerPID is the pid of the process listening behind c, 0 when unknown.
-func peerPID(c *net.UnixConn) int {
+// peerCred reads the credentials of the process at the other end of c.
+func peerCred(c *net.UnixConn) (peer, error) {
 	raw, err := c.SyscallConn()
 	if err != nil {
-		return 0
+		return peer{}, err
 	}
-	pid := 0
-	_ = raw.Control(func(fd uintptr) {
-		if p, err := unix.GetsockoptInt(int(fd), unix.SOL_LOCAL, unix.LOCAL_PEERPID); err == nil {
-			pid = p
+	var p peer
+	var credErr error
+	err = raw.Control(func(fd uintptr) {
+		xu, err := unix.GetsockoptXucred(int(fd), unix.SOL_LOCAL, unix.LOCAL_PEERCRED)
+		if err != nil {
+			credErr = err
+			return
+		}
+		p.uid = int(xu.Uid)
+		// The pid only fills SSH_AGENT_PID: its absence is not an error.
+		if pid, err := unix.GetsockoptInt(int(fd), unix.SOL_LOCAL, unix.LOCAL_PEERPID); err == nil {
+			p.pid = pid
 		}
 	})
-	return pid
+	if err == nil {
+		err = credErr
+	}
+	return p, err
 }

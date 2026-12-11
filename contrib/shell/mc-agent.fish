@@ -21,8 +21,9 @@ if type -q mc-agent
     test -d $dir; or mkdir -p -m 700 $dir 2>/dev/null
 
     # fish cannot evaluate sh syntax: read the csh output, "setenv NAME VALUE;".
+    # A path with a space comes single-quoted, and never contains a quote.
     for line in (mc-agent --address $MC_AGENT_SOCK -c $MC_AGENT_ARGS 2>/dev/null)
         set -l f (string match --regex --groups-only '^setenv (\S+) (.*);$' -- $line)
-        and set -gx $f[1] $f[2]
+        and set -gx $f[1] (string replace --regex '^\x27(.*)\x27$' '$1' -- $f[2])
     end
 end

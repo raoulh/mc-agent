@@ -12,10 +12,12 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	cli "github.com/jawher/mow.cli"
 
@@ -58,6 +60,7 @@ var (
 
 	readyTimeout = 10 * time.Second
 	probeTimeout = 2 * time.Second
+	lockTimeout  = 5 * time.Second
 
 	// processName is replaced by the tests.
 	processName = commandName
@@ -78,6 +81,9 @@ func runAgent(a *mcagent.Agent) error {
 	if *killOpt {
 		return killAgent(out, os.Getenv("SSH_AGENT_PID"), useCsh())
 	}
+	if err := checkSocketPath(*sockPath); err != nil {
+		return err
+	}
 	if *noFork {
 		return serve(a, *sockPath)
 	}
@@ -94,6 +100,27 @@ func useCsh() bool {
 	return strings.HasSuffix(os.Getenv("SHELL"), "csh")
 }
 
+// checkSocketPath refuses what writeEnv cannot put inside single quotes: a
+// quote, a newline, or "!", which csh expands even there.
+func checkSocketPath(path string) error {
+	for _, r := range path {
+		if r == '\'' || r == '!' || unicode.IsControl(r) {
+			return fmt.Errorf("%w: the socket path %q contains %q, which cannot be quoted for the shell", errUsage, path, r)
+		}
+	}
+	return nil
+}
+
+var shellSafe = regexp.MustCompile(`^[A-Za-z0-9_./:@%+=,-]+$`)
+
+// shellQuote leaves usual paths bare, like ssh-agent prints them.
+func shellQuote(s string) string {
+	if shellSafe.MatchString(s) {
+		return s
+	}
+	return "'" + s + "'"
+}
+
 func writeEnv(w io.Writer, csh bool, path string, pid int) {
 	set := func(name, value string) {
 		if csh {
@@ -102,7 +129,7 @@ func writeEnv(w io.Writer, csh bool, path string, pid int) {
 			_, _ = fmt.Fprintf(w, "%s=%s; export %s;\n", name, value, name)
 		}
 	}
-	set("SSH_AUTH_SOCK", path)
+	set("SSH_AUTH_SOCK", shellQuote(path))
 	if pid > 0 {
 		set("SSH_AGENT_PID", strconv.Itoa(pid))
 		_, _ = fmt.Fprintf(w, "echo Agent pid %d;\n", pid)
@@ -118,15 +145,18 @@ func killAgent(w io.Writer, pidText string, csh bool) error {
 		return fmt.Errorf("invalid SSH_AGENT_PID %q", pidText)
 	}
 	// A stale SSH_AGENT_PID may name a reused pid: never signal another program.
-	name, err := processName(pid)
-	if err != nil {
-		return fmt.Errorf("cannot identify process %d: %w", pid, err)
+	verify := func() error {
+		name, err := processName(pid)
+		if err != nil {
+			return fmt.Errorf("cannot identify process %d: %w", pid, err)
+		}
+		if name != agentName && name != selfName() {
+			return fmt.Errorf("process %d is %q, not %s", pid, name, agentName)
+		}
+		return nil
 	}
-	if name != agentName && name != selfName() {
-		return fmt.Errorf("process %d is %q, not %s", pid, name, agentName)
-	}
-	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
-		return fmt.Errorf("cannot kill process %d: %w", pid, err)
+	if err := terminate(pid, verify); err != nil {
+		return err
 	}
 	for _, v := range []string{"SSH_AUTH_SOCK", "SSH_AGENT_PID"} {
 		if csh {
@@ -136,6 +166,16 @@ func killAgent(w io.Writer, pidText string, csh bool) error {
 		}
 	}
 	_, _ = fmt.Fprintf(w, "echo Agent pid %d killed;\n", pid)
+	return nil
+}
+
+func terminateByPid(pid int, verify func() error) error {
+	if err := verify(); err != nil {
+		return err
+	}
+	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+		return fmt.Errorf("cannot kill process %d: %w", pid, err)
+	}
 	return nil
 }
 
@@ -170,18 +210,69 @@ const (
 // user to unlock it at every shell start.
 var agentProbe = append([]byte{0, 0, 0, 10, 27, 0, 0, 0, 5}, "query"...)
 
+type peer struct{ uid, pid int }
+
+var errNoPeerCred = errors.New("peer credentials are not available on this system")
+
+// checkSocketFile accepts only a socket of ours: anything else may be a trap
+// set in a shared directory. The mode is not checked, since nobody else can
+// create a file in our name, and older versions left sockets wider than 0600.
+func checkSocketFile(path string, mode os.FileMode, owner, self int) error {
+	switch {
+	case mode&os.ModeSymlink != 0:
+		return fmt.Errorf("%s is a symbolic link, not a socket", path)
+	case mode.Type() != os.ModeSocket:
+		return fmt.Errorf("%s exists and is not a socket", path)
+	case owner != self:
+		return fmt.Errorf("%s belongs to another user (uid %d)", path, owner)
+	}
+	return nil
+}
+
+// openSocketWarning flags a reused agent whose socket other users can
+// connect to, as older versions created it with the umask.
+func openSocketWarning(path string, mode os.FileMode) string {
+	if mode.Perm()&0o022 == 0 {
+		return ""
+	}
+	return fmt.Sprintf("mc-agent: the running agent lets other users connect to %s (mode %#o); restart it with this version (mc-agent -k, or stop its service)", path, mode.Perm())
+}
+
+func warnOpenSocket(path string) {
+	if fi, err := os.Lstat(path); err == nil {
+		if w := openSocketWarning(path, fi.Mode()); w != "" {
+			fmt.Fprintln(os.Stderr, w)
+		}
+	}
+}
+
+func checkSocketPeer(path string, uid, self int) error {
+	if uid != self {
+		return fmt.Errorf("%s is served by a process of another user (uid %d)", path, uid)
+	}
+	return nil
+}
+
+func fileOwner(fi os.FileInfo) int {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return int(st.Uid)
+	}
+	return -1
+}
+
 // inspectSocket tells whether path is free, left by a dead agent, or served by
-// an agent, whose pid is returned when the system can tell.
+// an agent, whose pid is returned when the system can tell. A socket that is
+// not ours is an error, never stale: it must not be reused nor removed.
 func inspectSocket(path string) (sockState, int, error) {
-	fi, err := os.Stat(path)
+	fi, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return sockAbsent, 0, nil
 	}
 	if err != nil {
 		return 0, 0, err
 	}
-	if fi.Mode().Type() != os.ModeSocket {
-		return 0, 0, fmt.Errorf("%s exists and is not a socket", path)
+	if err := checkSocketFile(path, fi.Mode(), fileOwner(fi), os.Getuid()); err != nil {
+		return 0, 0, err
 	}
 	c, err := net.DialTimeout("unix", path, probeTimeout)
 	switch {
@@ -193,6 +284,20 @@ func inspectSocket(path string) (sockState, int, error) {
 		return 0, 0, err
 	}
 	defer c.Close()
+	pid := 0
+	if uc, ok := c.(*net.UnixConn); ok {
+		p, err := peerCred(uc)
+		switch {
+		case errors.Is(err, errNoPeerCred):
+		case err != nil:
+			return 0, 0, fmt.Errorf("cannot identify the process serving %s: %w", path, err)
+		default:
+			if err := checkSocketPeer(path, p.uid, os.Getuid()); err != nil {
+				return 0, 0, err
+			}
+			pid = p.pid
+		}
+	}
 	notAgent := fmt.Errorf("%s is served by a program that is not an SSH agent", path)
 	_ = c.SetDeadline(time.Now().Add(probeTimeout))
 	if _, err := c.Write(agentProbe); err != nil {
@@ -205,10 +310,6 @@ func inspectSocket(path string) (sockState, int, error) {
 	// SSH_AGENT_FAILURE, SSH_AGENT_SUCCESS or SSH_AGENT_EXTENSION_FAILURE.
 	if reply[4] != 5 && reply[4] != 6 && reply[4] != 28 {
 		return 0, 0, notAgent
-	}
-	pid := 0
-	if uc, ok := c.(*net.UnixConn); ok {
-		pid = peerPID(uc)
 	}
 	return sockLive, pid, nil
 }
@@ -226,8 +327,8 @@ func listenUnix(path string) (net.Listener, error) {
 		return nil, err
 	}
 	defer dir.Close()
-	if err := syscall.Flock(int(dir.Fd()), syscall.LOCK_EX); err != nil {
-		return nil, fmt.Errorf("cannot lock %s: %w", filepath.Dir(path), err)
+	if err := lockDir(dir, lockTimeout); err != nil {
+		return nil, err
 	}
 	defer func() { _ = syscall.Flock(int(dir.Fd()), syscall.LOCK_UN) }()
 
@@ -261,15 +362,65 @@ func listenUnix(path string) (net.Listener, error) {
 	return l, nil
 }
 
+// lockDir does not wait forever: in a shared directory another user can hold
+// the lock.
+func lockDir(dir *os.File, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		err := syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			return fmt.Errorf("cannot lock %s: %w", dir.Name(), err)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("cannot lock %s: another process has held the lock for %s", dir.Name(), timeout)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 // isOwnedTempDir limits what the daemon may RemoveAll when the directory comes
 // from the environment.
 func isOwnedTempDir(dir string) bool {
 	return dir != "" && filepath.Dir(dir) == tmpRoot && strings.HasPrefix(filepath.Base(dir), tmpPrefix)
 }
 
+// openLog refuses a link or a file of another user planted at path, and
+// closes a file that other users could read. O_NONBLOCK keeps a FIFO from
+// blocking the open; it changes nothing for a regular file.
 func openLog(path string) (*os.File, error) {
 	//nolint:gosec // G304: the user names the log file
-	return os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	if errors.Is(err, syscall.ELOOP) {
+		return nil, fmt.Errorf("log file %s is a symbolic link", path)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := checkLog(f); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func checkLog(f *os.File) error {
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("log file %s is not a regular file", f.Name())
+	}
+	if owner := fileOwner(fi); owner != os.Getuid() {
+		return fmt.Errorf("log file %s belongs to another user (uid %d)", f.Name(), owner)
+	}
+	if fi.Mode().Perm()&^0o600 != 0 {
+		return f.Chmod(0o600)
+	}
+	return nil
 }
 
 // startBackground starts the daemon, waits until it answers, then prints the
@@ -289,6 +440,7 @@ func startBackground(path string) error {
 			return err
 		}
 		if state == sockLive {
+			warnOpenSocket(path)
 			writeEnv(out, useCsh(), path, pid)
 			return nil
 		}
@@ -431,6 +583,7 @@ func serve(a *mcagent.Agent, path string) error {
 	if errors.As(err, &running) {
 		slog.Info("an agent already serves this socket, exiting", "socket", path)
 		ownedDir = ""
+		warnOpenSocket(path)
 		writeEnv(out, useCsh(), path, running.pid)
 		return nil
 	}
@@ -438,6 +591,7 @@ func serve(a *mcagent.Agent, path string) error {
 		return err
 	}
 	defer os.Remove(path)
+	l = uidListener{Listener: l, self: os.Getuid()}
 
 	go func() {
 		sig := <-sigc
@@ -465,3 +619,45 @@ func serve(a *mcagent.Agent, path string) error {
 		}()
 	}
 }
+
+// uidListener drops clients of another user, as ssh-agent does, in case the
+// mode of the socket or of its directory lets them connect.
+type uidListener struct {
+	net.Listener
+	self int
+}
+
+func (l uidListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if err := checkClient(c, l.self); err != nil {
+			slog.Warn("refusing a client", "error", err)
+			_ = c.Close()
+			continue
+		}
+		return c, nil
+	}
+}
+
+func checkClient(c net.Conn, self int) error {
+	uc, ok := c.(*net.UnixConn)
+	if !ok {
+		return nil
+	}
+	p, err := peerCred(uc)
+	if errors.Is(err, errNoPeerCred) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cannot read the client credentials: %w", err)
+	}
+	if !clientAllowed(p.uid, self) {
+		return fmt.Errorf("client uid %d is neither %d nor root", p.uid, self)
+	}
+	return nil
+}
+
+func clientAllowed(uid, self int) bool { return uid == self || uid == 0 }
