@@ -5,10 +5,12 @@ package mcagent
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -25,6 +27,9 @@ var errLockUnsupported = errors.New("agent locking is not supported")
 type Agent struct {
 	node store.Node
 	ttl  time.Duration
+	// warn receives the messages meant for the user, which must not depend
+	// on --debug.
+	warn io.Writer
 
 	mu      sync.Mutex
 	keyring agent.ExtendedAgent
@@ -41,16 +46,62 @@ var _ agent.ExtendedAgent = (*Agent)(nil)
 // New returns an agent backed by node that forgets its keys ttl after the
 // last request.
 func New(node store.Node, ttl time.Duration) *Agent {
-	return &Agent{node: node, ttl: ttl, keyring: newKeyring()}
+	return &Agent{node: node, ttl: ttl, warn: os.Stderr, keyring: newKeyring()}
 }
 
 func newKeyring() agent.ExtendedAgent {
 	return agent.NewKeyring().(agent.ExtendedAgent)
 }
 
-// Serve handles agent requests on rw until it is closed.
+// maxRequest is the request size limit of agent.ServeAgent.
+const maxRequest = 16 << 20
+
+var failureReply = []byte{0, 0, 0, 1, 5}
+
+// Serve handles agent requests on rw until it is closed, then returns io.EOF.
+// Requests go one by one to agent.ServeAgent, except the addition of FIDO
+// keys: ServeAgent refuses them before calling Add, without telling why.
 func (a *Agent) Serve(rw io.ReadWriter) error {
-	return agent.ServeAgent(a, rw)
+	var length [4]byte
+	for {
+		if _, err := io.ReadFull(rw, length[:]); err != nil {
+			return err
+		}
+		l := binary.BigEndian.Uint32(length[:])
+		if l == 0 || l > maxRequest {
+			return fmt.Errorf("agent: bad request size %d", l)
+		}
+		req := make([]byte, 4+l)
+		copy(req, length[:])
+		if _, err := io.ReadFull(rw, req[4:]); err != nil {
+			return err
+		}
+		if typ, ok := securityKeyAdd(req[4:]); ok {
+			_, _ = fmt.Fprintf(a.warn, "mc-agent: refusing %s key: %v\n", typ, store.ErrSecurityKey)
+			if _, err := rw.Write(failureReply); err != nil {
+				return err
+			}
+			continue
+		}
+		one := struct {
+			io.Reader
+			io.Writer
+		}{bytes.NewReader(req), rw}
+		if err := agent.ServeAgent(a, one); !errors.Is(err, io.EOF) {
+			return err
+		}
+	}
+}
+
+func securityKeyAdd(req []byte) (string, bool) {
+	var head struct {
+		Type string `sshtype:"17|25"`
+		Rest []byte `ssh:"rest"`
+	}
+	if ssh.Unmarshal(req, &head) != nil || !store.IsSecurityKey(head.Type) {
+		return "", false
+	}
+	return head.Type, true
 }
 
 // Close stops the expiry timer.
@@ -156,41 +207,73 @@ func (a *Agent) Add(key agent.AddedKey) error {
 	}
 	defer a.mu.Unlock()
 
-	pub, err := store.PublicKey(key.PrivateKey)
+	blob, err := store.MarshalAddedKey(key)
 	if err != nil {
 		return err
 	}
-	if a.contains(pub.Marshal()) {
+	entry := store.ParseEntry(blob)
+	if entry.Err != nil {
+		return entry.Err
+	}
+	id, err := identity(entry.Key)
+	if err != nil {
+		return err
+	}
+	undo, err := keyringKey(key)
+	if err != nil {
+		return err
+	}
+	if a.contains(id) {
 		// Already on the device; it may have been removed from memory only.
 		return a.keyring.Add(key)
-	}
-	blob, err := store.MarshalKey(key.PrivateKey, key.Comment)
-	if err != nil {
-		return err
 	}
 	// The keyring rejects constraints it cannot honour: try it before
 	// writing to the device, and undo it if the write fails.
 	if err := a.keyring.Add(key); err != nil {
 		return err
 	}
-	entries := append(slices.Clone(a.entries), store.ParseEntry(blob))
+	entries := append(slices.Clone(a.entries), entry)
 	if err := store.Save(context.Background(), a.node, entries); err != nil {
-		if rerr := a.keyring.Remove(pub); rerr != nil {
+		if rerr := a.keyring.Remove(undo); rerr != nil {
 			slog.Warn("agent: cannot undo key addition", "error", rerr)
 		}
 		return fmt.Errorf("cannot store the key on the device: %w", err)
 	}
 	a.entries = entries
 	a.loaded = true
+	if store.IsPostQuantum(entry.Type) {
+		_, _ = fmt.Fprintln(a.warn, "mc-agent: "+store.PostQuantumWarning)
+	}
 	return nil
 }
 
-func (a *Agent) contains(pubBlob []byte) bool {
+// identity is what the device keeps of a key's public part: the certificate
+// when the blob holds one, else the public key.
+func identity(k *agent.AddedKey) ([]byte, error) {
+	if k.Certificate != nil {
+		return k.Certificate.Marshal(), nil
+	}
+	pub, err := store.PublicKey(k.PrivateKey)
+	if err != nil {
+		return nil, err
+	}
+	return pub.Marshal(), nil
+}
+
+// keyringKey is the public key under which the keyring indexes k.
+func keyringKey(k agent.AddedKey) (ssh.PublicKey, error) {
+	if k.Certificate != nil {
+		return k.Certificate, nil
+	}
+	return store.PublicKey(k.PrivateKey)
+}
+
+func (a *Agent) contains(id []byte) bool {
 	for _, e := range a.entries {
 		if e.Key == nil {
 			continue
 		}
-		if p, err := store.PublicKey(e.Key.PrivateKey); err == nil && bytes.Equal(p.Marshal(), pubBlob) {
+		if got, err := identity(e.Key); err == nil && bytes.Equal(got, id) {
 			return true
 		}
 	}

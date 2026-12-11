@@ -72,10 +72,10 @@ func serve(t *testing.T, a *Agent) agent.ExtendedAgent {
 	go func() {
 		defer close(done)
 		_ = a.Serve(c2)
-		c2.Close()
+		_ = c2.Close()
 	}()
 	t.Cleanup(func() {
-		c1.Close()
+		_ = c1.Close()
 		<-done
 		a.Close()
 	})
