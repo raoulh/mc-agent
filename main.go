@@ -1,76 +1,62 @@
-// +build go1.7
-
 package main
 
 import (
 	"fmt"
-	"io/ioutil"
-	"log"
+	"io"
+	"log/slog"
 	"os"
-	"runtime"
 	"time"
 
-	"github.com/jawher/mow.cli"
+	cli "github.com/jawher/mow.cli"
+
+	"github.com/raoulh/mc-agent/internal/mcagent"
+	"github.com/raoulh/mc-agent/internal/moolticute"
 )
 
-const (
-	CharStar     = "\u2737"
-	CharAbort    = "\u2718"
-	CharCheck    = "\u2714"
-	CharWarning  = "\u26A0"
-	CharArrow    = "\u2012\u25b6"
-	CharVertLine = "\u2502"
-)
+// Set at link time by the release build.
+var version = "dev"
+
+const charAbort = "✘"
 
 var (
-	timeoutClearKeys Duration = Duration(time.Minute * 15)
-	mcUrl            *string
+	timeoutClearKeys = duration(15 * time.Minute)
+	mcURL            *string
 	debugOpt         *bool
-	cliAction        *string
-	outputProgress   *bool //used by moolticute for loading keys into gui
-	listFingerprints *bool
-	keyNumber        *int
-	allKeys          *bool
-	keysFilename     *[]string
-	keyFilename      *string
+	outputProgress   *bool
 )
 
-// Declare Duration type for CLI
-type Duration time.Duration
+type duration time.Duration
 
-// Make it implement flag.Value
-func (d *Duration) Set(v string) error {
+func (d *duration) Set(v string) error {
 	parsed, err := time.ParseDuration(v)
 	if err != nil {
 		return err
 	}
-	*d = Duration(parsed)
+	*d = duration(parsed)
 	return nil
 }
 
-func (d *Duration) String() string {
-	duration := time.Duration(*d)
-	return duration.String()
+func (d *duration) String() string {
+	return time.Duration(*d).String()
 }
 
-func exit(err error, exit int) {
-	fmt.Fprintln(os.Stderr, CharAbort, err)
-	cli.Exit(exit)
+func exit(err error, code int) {
+	fmt.Fprintln(os.Stderr, charAbort, err)
+	cli.Exit(code)
 }
 
 func main() {
-	runtime.GOMAXPROCS(runtime.NumCPU())
-
-	app := cli.App("mc-agent", LongHelpText)
+	app := cli.App("mc-agent", longHelpText)
+	app.Version("version", "mc-agent "+version)
 
 	app.Spec = "[-d][-m][--debug][-p]"
 
 	app.VarOpt("d duration", &timeoutClearKeys, "How long you want the agent to keep keys into memory (default to 15min)")
-	mcUrl = app.StringOpt("m moolticute_url", MOOLTICUTE_DAEMON_URL, "Use a different url for connecting to moolticute")
+	mcURL = app.StringOpt("m moolticute_url", moolticute.DefaultURL, "Use a different url for connecting to moolticute")
 	debugOpt = app.BoolOpt("debug", false, "Add debug log to stdout")
 	outputProgress = app.BoolOpt("p output_progress", false, "Used by moolticute GUI")
 
-	SetupPlatformOpts(app)
+	setupPlatformOpts(app)
 
 	app.Command("public", "List public key parameters of all identities", func(cmd *cli.Cmd) {
 		var (
@@ -83,23 +69,21 @@ func main() {
 		cmd.Action = func() {
 			setupLogger()
 			if *listFingerprints {
-				listKeysCommand(ListPubFinger, *keyNumber)
+				listKeysCommand(os.Stdout, newClient(), listPubFinger, *keyNumber)
 			} else {
-				listKeysCommand(ListPublicKeys, *keyNumber)
+				listKeysCommand(os.Stdout, newClient(), listPublicKeys, *keyNumber)
 			}
 		}
 	})
 
 	app.Command("private", "Print the private key in PEM format", func(cmd *cli.Cmd) {
-		var (
-			keyNumber = cmd.IntArg("KEYNUM", 0, "Select which key to output")
-		)
+		keyNumber := cmd.IntArg("KEYNUM", 0, "Select which key to output")
 
 		cmd.Spec = "[KEYNUM]"
 
 		cmd.Action = func() {
 			setupLogger()
-			listKeysCommand(ListPrivKey, *keyNumber)
+			listKeysCommand(os.Stdout, newClient(), listPrivKey, *keyNumber)
 		}
 	})
 
@@ -116,23 +100,21 @@ func main() {
 			if *allKeys {
 				*keyNumber = -1
 			}
-			delKeysCommand(*keyNumber)
+			delKeysCommand(os.Stdout, newClient(), *keyNumber)
 		}
 	})
 
 	app.Command("add", "Add one or more keys into the keychain", func(cmd *cli.Cmd) {
-		var (
-			keysFilename = cmd.Strings(cli.StringsArg{
-				Name: "KEY",
-				Desc: "Private keys to import into the device",
-			})
-		)
+		keysFilename := cmd.Strings(cli.StringsArg{
+			Name: "KEY",
+			Desc: "Private keys to import into the device",
+		})
 
 		cmd.Spec = "KEY..."
 
 		cmd.Action = func() {
 			setupLogger()
-			addKeysCommand(*keysFilename)
+			addKeysCommand(os.Stdout, newClient(), *keysFilename)
 		}
 	})
 
@@ -145,16 +127,17 @@ func main() {
 
 		cmd.Action = func() {
 			setupLogger()
-			fnames := make([]string, 1)
-			fnames[0] = *keyFilename
-			doCliAction(*cliAction, *keyNumber, fnames)
+			doCliAction(os.Stdout, newClient(), *cliAction, *keyNumber, []string{*keyFilename})
 		}
 	})
 
-	//Main action of the tool is to start the Agent
 	app.Action = func() {
 		setupLogger()
-		RunAgent()
+		a := mcagent.New(newClient(), time.Duration(timeoutClearKeys))
+		defer a.Close()
+		if err := runAgent(a); err != nil {
+			exit(err, 1)
+		}
 	}
 
 	if err := app.Run(os.Args); err != nil {
@@ -162,10 +145,20 @@ func main() {
 	}
 }
 
+func newClient() *moolticute.Client {
+	c := &moolticute.Client{URL: *mcURL}
+	if *outputProgress {
+		c.Progress = os.Stdout
+	}
+	return c
+}
+
+// Logs go to stderr: stdout is read by the Moolticute GUI and by shells
+// evaluating the agent's output.
 func setupLogger() {
 	if !*debugOpt {
-		//completely disable debug output
-		log.SetFlags(0)
-		log.SetOutput(ioutil.Discard)
+		slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+		return
 	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})))
 }
