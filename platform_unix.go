@@ -214,8 +214,9 @@ type peer struct{ uid, pid int }
 
 var errNoPeerCred = errors.New("peer credentials are not available on this system")
 
-// checkSocketFile accepts only a socket of ours that other users cannot
-// connect to: anything else may be a trap set in a shared directory.
+// checkSocketFile accepts only a socket of ours: anything else may be a trap
+// set in a shared directory. The mode is not checked, since nobody else can
+// create a file in our name, and older versions left sockets wider than 0600.
 func checkSocketFile(path string, mode os.FileMode, owner, self int) error {
 	switch {
 	case mode&os.ModeSymlink != 0:
@@ -224,10 +225,25 @@ func checkSocketFile(path string, mode os.FileMode, owner, self int) error {
 		return fmt.Errorf("%s exists and is not a socket", path)
 	case owner != self:
 		return fmt.Errorf("%s belongs to another user (uid %d)", path, owner)
-	case mode.Perm()&0o077 != 0:
-		return fmt.Errorf("%s has mode %#o: other users can connect to it", path, mode.Perm())
 	}
 	return nil
+}
+
+// openSocketWarning flags a reused agent whose socket other users can
+// connect to, as older versions created it with the umask.
+func openSocketWarning(path string, mode os.FileMode) string {
+	if mode.Perm()&0o022 == 0 {
+		return ""
+	}
+	return fmt.Sprintf("mc-agent: the running agent lets other users connect to %s (mode %#o); restart it with this version (mc-agent -k, or stop its service)", path, mode.Perm())
+}
+
+func warnOpenSocket(path string) {
+	if fi, err := os.Lstat(path); err == nil {
+		if w := openSocketWarning(path, fi.Mode()); w != "" {
+			fmt.Fprintln(os.Stderr, w)
+		}
+	}
 }
 
 func checkSocketPeer(path string, uid, self int) error {
@@ -424,6 +440,7 @@ func startBackground(path string) error {
 			return err
 		}
 		if state == sockLive {
+			warnOpenSocket(path)
 			writeEnv(out, useCsh(), path, pid)
 			return nil
 		}
@@ -566,6 +583,7 @@ func serve(a *mcagent.Agent, path string) error {
 	if errors.As(err, &running) {
 		slog.Info("an agent already serves this socket, exiting", "socket", path)
 		ownedDir = ""
+		warnOpenSocket(path)
 		writeEnv(out, useCsh(), path, running.pid)
 		return nil
 	}

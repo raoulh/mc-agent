@@ -108,12 +108,14 @@ the variables, so the command is safe to run from every shell. A socket left by
 a dead agent is replaced. A path that is not a socket, or a socket that is not
 served by an agent, is an error and is never deleted.
 
-mc-agent only reuses or replaces a socket that you own and that only you can
-open (no group or other permission bits), served by a process of your user. A
-symbolic link, a socket of another user, a socket with a wider mode or one
-served by another user's process is an error (exit code 1), never reused nor
-deleted: another user could otherwise set a socket that answers like an agent
-and receive your keys.
+mc-agent only reuses or replaces a socket that you own, served by a process of
+your user. A symbolic link, a socket of another user or one served by another
+user's process is an error (exit code 1), never reused nor deleted: another user
+could otherwise set a socket that answers like an agent and receive your keys.
+A stale socket of yours is replaced by one in mode 0600, whatever its mode. A
+running agent whose socket lets other users connect (group or other write
+permission, as older versions left it) is still reused, with a warning on
+stderr: restart it (`mc-agent -k`, or stop its service) to get a 0600 socket.
 
 Options:
 

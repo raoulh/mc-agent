@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -172,24 +173,50 @@ func TestInspectSocket(t *testing.T) {
 			t.Errorf("err %v", err)
 		}
 	})
-	t.Run("agent on a socket open to others", func(t *testing.T) {
+	// Older versions created their socket with the umask: ours all the same.
+	t.Run("our agent on a socket open to others", func(t *testing.T) {
 		p := filepath.Join(dir, "open")
 		fakeAgent(t, p, 0o666)
-		if _, _, err := inspectSocket(p); err == nil || !strings.Contains(err.Error(), "other users can connect") {
-			t.Errorf("err %v", err)
+		if state, _, err := inspectSocket(p); err != nil || state != sockLive {
+			t.Errorf("state %v, err %v", state, err)
 		}
 	})
-	t.Run("stale socket open to others", func(t *testing.T) {
+	t.Run("our stale socket open to others", func(t *testing.T) {
 		p := filepath.Join(dir, "openstale")
 		staleSocket(t, p)
 		//nolint:gosec // G302: the wide mode is the case under test
 		if err := os.Chmod(p, 0o660); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := inspectSocket(p); err == nil {
-			t.Error("no error")
+		if state, _, err := inspectSocket(p); err != nil || state != sockStale {
+			t.Errorf("state %v, err %v", state, err)
 		}
 	})
+}
+
+func TestOpenSocketWarning(t *testing.T) {
+	for _, c := range []struct {
+		mode os.FileMode
+		warn bool
+	}{
+		{0o600, false},
+		{0o700, false},
+		{0o644, false},
+		// Connecting needs write permission: 0755 keeps others out.
+		{0o755, false},
+		{0o775, true},
+		{0o620, true},
+		{0o602, true},
+		{0o666, true},
+	} {
+		w := openSocketWarning("/s", os.ModeSocket|c.mode)
+		if (w != "") != c.warn {
+			t.Errorf("%#o: %q", c.mode, w)
+		}
+		if c.warn && !strings.Contains(w, fmt.Sprintf("mode %#o", c.mode)) {
+			t.Errorf("%#o: %q", c.mode, w)
+		}
+	}
 }
 
 func TestCheckSocketFile(t *testing.T) {
@@ -207,9 +234,10 @@ func TestCheckSocketFile(t *testing.T) {
 		{"symbolic link", os.ModeSymlink | 0o777, me, "symbolic link"},
 		{"another user", os.ModeSocket | 0o600, other, "another user (uid 1001)"},
 		{"root", os.ModeSocket | 0o600, 0, "another user (uid 0)"},
-		{"group", os.ModeSocket | 0o660, me, "mode 0660"},
-		{"others", os.ModeSocket | 0o606, me, "mode 0606"},
-		{"group read", os.ModeSocket | 0o640, me, "mode 0640"},
+		{"ours, open to the group", os.ModeSocket | 0o660, me, ""},
+		{"ours, open to all", os.ModeSocket | 0o777, me, ""},
+		{"another user, private", os.ModeSocket | 0o600, other, "another user"},
+		{"another user, open to all", os.ModeSocket | 0o777, other, "another user"},
 	} {
 		err := checkSocketFile("/s", c.mode, c.owner, me)
 		if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
@@ -334,6 +362,24 @@ func TestListenUnix(t *testing.T) {
 			t.Errorf("dial: %v", err)
 		} else {
 			_ = c.Close()
+		}
+	})
+	t.Run("our stale socket open to others is replaced", func(t *testing.T) {
+		for _, mode := range []os.FileMode{0o666, 0o660, 0o755} {
+			p := filepath.Join(dir, fmt.Sprintf("wide%o", mode))
+			staleSocket(t, p)
+			if err := os.Chmod(p, mode); err != nil {
+				t.Fatal(err)
+			}
+			l, err := listenUnix(p)
+			if err != nil {
+				t.Fatalf("%#o: %v", mode, err)
+			}
+			fi, err := os.Lstat(p)
+			_ = l.Close()
+			if err != nil || fi.Mode().Perm() != 0o600 {
+				t.Errorf("%#o: now %v %v", mode, fi, err)
+			}
 		}
 	})
 	t.Run("live agent is kept", func(t *testing.T) {
@@ -899,6 +945,28 @@ func TestBackgroundAgentStaleSocket(t *testing.T) {
 	_ = syscall.Kill(pid, syscall.SIGTERM)
 }
 
+// An agent of an older version, whose socket was created with the umask, is
+// still reused, with a warning.
+func TestBackgroundAgentReusesOpenSocket(t *testing.T) {
+	srv := mctest.New(t)
+	sock := filepath.Join(shortDir(t), "open.sock")
+	// The fake agent runs in the test process: the pid printed is ours, so
+	// parseEnv, which kills it, must not be used here.
+	fakeAgent(t, sock, 0o666)
+	for _, mode := range [][]string{{"-s"}, {"--no-fork"}} {
+		out, errOut, code := mcAgent(t, srv, []string{"SHELL=/bin/sh"}, append(mode, "--address", sock)...)
+		if code != 0 || !strings.HasPrefix(out, "SSH_AUTH_SOCK="+sock+";") || !strings.Contains(out, "SSH_AGENT_PID="+strconv.Itoa(os.Getpid())+";") {
+			t.Errorf("%v: exit %d, stdout %q, stderr %q", mode, code, out, errOut)
+		}
+		if !strings.Contains(errOut, "lets other users connect") || !strings.Contains(errOut, "mode 0666") {
+			t.Errorf("%v: stderr %q", mode, errOut)
+		}
+	}
+	if fi, err := os.Lstat(sock); err != nil || fi.Mode().Perm() != 0o666 {
+		t.Errorf("socket of the running agent changed: %v %v", fi, err)
+	}
+}
+
 func TestBackgroundAgentRefusals(t *testing.T) {
 	srv := mctest.New(t)
 	dir := shortDir(t)
@@ -922,16 +990,6 @@ func TestBackgroundAgentRefusals(t *testing.T) {
 
 	if _, _, code := mcAgent(t, srv, nil, "-k"); code == 0 {
 		t.Error("-k without SSH_AGENT_PID succeeded")
-	}
-
-	// Anyone could have bound a socket open to all: its answers prove nothing.
-	open := filepath.Join(dir, "open.sock")
-	fakeAgent(t, open, 0o666)
-	if out, errOut, code := mcAgent(t, srv, nil, "-s", "--address", open); code != 1 || out != "" || !strings.Contains(errOut, "other users can connect") {
-		t.Errorf("open socket: exit %d, stdout %q, stderr %q", code, out, errOut)
-	}
-	if fi, err := os.Lstat(open); err != nil || fi.Mode().Type() != os.ModeSocket {
-		t.Errorf("open socket removed: %v", err)
 	}
 
 	link := filepath.Join(dir, "link.sock")
