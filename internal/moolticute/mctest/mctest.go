@@ -1,7 +1,7 @@
 // Package mctest is an in-memory Moolticute daemon for tests. It answers
-// get_data_node, set_data_node and data_node_exists like the real
-// WSServerCon, and pushes the device state on each new connection. By
-// default the device is an unlocked Mooltipass BLE.
+// get_data_node, set_data_node, data_node_exists and list_files_cache like
+// the real WSServerCon, and pushes the device state on each new connection.
+// By default the device is an unlocked Mooltipass BLE.
 package mctest
 
 import (
@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -42,6 +43,17 @@ type Server struct {
 	refuse      bool
 	noExists    bool
 	unplugOnReq bool
+	hangUpOnReq bool
+
+	cache       *filesCache
+	cacheSilent bool
+	fetch       *filesCache
+	fetchPush   bool
+}
+
+type filesCache struct {
+	sync  bool
+	names []string
 }
 
 // New starts a server that is closed with the test.
@@ -182,6 +194,42 @@ func (s *Server) UnplugOnRequest(on bool) {
 	s.unplugOnReq = on
 }
 
+// SetFilesCache sets the answer to list_files_cache. Without it, a BLE lists
+// its nodes in lower case, in sync, and other devices an empty list out of
+// sync.
+func (s *Server) SetFilesCache(sync bool, names ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cache = &filesCache{sync: sync, names: names}
+}
+
+// FetchFilesCache makes the next list_files_cache answer list only partial,
+// in sync, as while Moolticute fetches the file names. With push, the fetch
+// then ends and the full list is pushed unrequested, as filesCacheChanged
+// does; without it, later answers give the full list.
+func (s *Server) FetchFilesCache(push bool, partial ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fetch = &filesCache{sync: true, names: partial}
+	s.fetchPush = push
+}
+
+// SilentFilesCache makes the daemon ignore list_files_cache, as Moolticute
+// does when the device is not unlocked.
+func (s *Server) SilentFilesCache(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cacheSilent = on
+}
+
+// HangUpOnRequest makes the daemon close the connection instead of answering
+// get_data_node and set_data_node.
+func (s *Server) HangUpOnRequest(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hangUpOnReq = on
+}
+
 // Received returns the node_data of every set_data_node received, in order.
 func (s *Server) Received() []string {
 	s.mu.Lock()
@@ -206,6 +254,16 @@ func StatusChanged(status string) string {
 	return `{"msg":"status_changed","data":` + quote(status) + `}`
 }
 
+// FilesCacheList is a raw files_cache_list message.
+func FilesCacheList(sync bool, names ...string) string {
+	files := make([]map[string]string, 0, len(names))
+	for _, n := range names {
+		files = append(files, map[string]string{"name": n})
+	}
+	b, _ := json.Marshal(map[string]interface{}{"msg": "files_cache_list", "sync": sync, "data": files})
+	return string(b)
+}
+
 // MPDisconnected is a raw mp_disconnected message.
 func MPDisconnected() string { return `{"msg":"mp_disconnected"}` }
 
@@ -220,6 +278,21 @@ const (
 	ReadFailed  = "failed to select context on device"
 	WriteFailed = "writing data to device failed"
 )
+
+func (s *Server) filesCache() filesCache {
+	if s.cache != nil {
+		return *s.cache
+	}
+	if s.hw != "ble" {
+		return filesCache{}
+	}
+	c := filesCache{sync: true}
+	for name := range s.nodes {
+		c.names = append(c.names, strings.ToLower(name))
+	}
+	sort.Strings(c.names)
+	return c
+}
 
 func quote(s string) string {
 	b, _ := json.Marshal(s)
@@ -252,12 +325,22 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		if json.Unmarshal(raw, &req) != nil {
 			return
 		}
-		for _, m := range s.answer(req.Msg, req.ClientID, req.Data) {
+		msgs := s.answer(req.Msg, req.ClientID, req.Data)
+		if s.hangsUp(req.Msg) {
+			return
+		}
+		for _, m := range msgs {
 			if err := conn.WriteMessage(websocket.TextMessage, []byte(m)); err != nil {
 				return
 			}
 		}
 	}
+}
+
+func (s *Server) hangsUp(msg string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hangUpOnReq && (msg == "get_data_node" || msg == "set_data_node")
 }
 
 func (s *Server) greeting() []string {
@@ -326,6 +409,20 @@ func (s *Server) answer(msg, clientID string, in map[string]interface{}) []strin
 		}
 		_, ok := s.nodes[service]
 		return reply(map[string]interface{}{"service": service, "exists": ok})
+	case "list_files_cache":
+		if s.cacheSilent || s.status != "Unlocked" && s.status != "MMMMode" {
+			return out
+		}
+		full := s.filesCache()
+		if f := s.fetch; f != nil {
+			s.fetch = nil
+			out = append(out, FilesCacheList(f.sync, f.names...))
+			if s.fetchPush {
+				out = append(out, FilesCacheList(full.sync, full.names...))
+			}
+			return out
+		}
+		return append(out, FilesCacheList(full.sync, full.names...))
 	case "set_data_node":
 		dec, _ := base64.StdEncoding.DecodeString(nodeData)
 		if len(dec) == 0 {
