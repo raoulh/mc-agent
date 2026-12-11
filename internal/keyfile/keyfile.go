@@ -54,9 +54,12 @@ func ParseWith(name string, data, pubData []byte, ask AskFunc) (priv any, commen
 			label = "key"
 		}
 	}
-	if block != nil && block.Type == "DSA PRIVATE KEY" {
+	switch {
+	case block != nil && block.Type == "DSA PRIVATE KEY":
 		priv, err = parseDSAPEM(block, label, ask)
-	} else {
+	case block != nil && block.Type == "EC PRIVATE KEY":
+		priv, err = parseECPEM(block, label, ask)
+	default:
 		priv, err = ssh.ParseRawPrivateKey(data)
 		var missing *ssh.PassphraseMissingError
 		if errors.As(err, &missing) {
