@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"sync"
 	"time"
@@ -44,6 +45,15 @@ type Agent struct {
 	busy    int
 	closed  bool
 	timer   *time.Timer
+	// The keys removed by ssh-add -d/-D, by identity, until the keys expire.
+	// Installing keys read from the device applies them, so that a read in
+	// progress during a removal does not bring the keys back.
+	hideAll bool
+	hidden  map[string]bool
+	shown   map[string]bool
+
+	// conns bounds the connections served at once.
+	conns chan struct{}
 }
 
 var _ agent.ExtendedAgent = (*Agent)(nil)
@@ -51,15 +61,26 @@ var _ agent.ExtendedAgent = (*Agent)(nil)
 // New returns an agent backed by node that forgets its keys ttl after the
 // last request.
 func New(node store.Node, ttl time.Duration) *Agent {
-	return &Agent{node: node, ttl: ttl, warn: os.Stderr, keyring: newKeyring()}
+	return &Agent{
+		node: node, ttl: ttl, warn: os.Stderr, keyring: newKeyring(),
+		hidden: map[string]bool{}, shown: map[string]bool{},
+		conns: make(chan struct{}, maxConns),
+	}
 }
 
 func newKeyring() agent.ExtendedAgent {
 	return agent.NewKeyring().(agent.ExtendedAgent)
 }
 
-// maxRequest is the request size limit of agent.ServeAgent.
-const maxRequest = 16 << 20
+// maxRequest is well above the largest request a client sends: adding a
+// post-quantum certificate takes a few KiB.
+const maxRequest = 256 << 10
+
+// maxConns is the number of connections served at once; each one may hold a
+// request buffer of maxRequest.
+const maxConns = 64
+
+var errTooManyConns = errors.New("agent: too many connections")
 
 var failureReply = []byte{0, 0, 0, 1, 5}
 
@@ -67,6 +88,16 @@ var failureReply = []byte{0, 0, 0, 1, 5}
 // Requests go one by one to agent.ServeAgent, except the addition of FIDO
 // keys: ServeAgent refuses them before calling Add, without telling why.
 func (a *Agent) Serve(rw io.ReadWriter) error {
+	select {
+	case a.conns <- struct{}{}:
+		defer func() { <-a.conns }()
+	default:
+		slog.Debug("agent: too many connections, closing one", "max", maxConns)
+		if c, ok := rw.(io.Closer); ok {
+			_ = c.Close()
+		}
+		return errTooManyConns
+	}
 	var length [4]byte
 	for {
 		if _, err := io.ReadFull(rw, length[:]); err != nil {
@@ -154,6 +185,9 @@ func (a *Agent) expire(gen uint64) {
 	slog.Debug("agent: forgetting keys after inactivity")
 	a.keyring = newKeyring()
 	a.loaded = false
+	a.hideAll = false
+	clear(a.hidden)
+	clear(a.shown)
 }
 
 // ensureLoaded reads the keys from the device unless they are in memory.
@@ -197,7 +231,10 @@ func (a *Agent) install(entries []store.Entry) {
 	a.keyring = newKeyring()
 	for i, e := range entries {
 		if e.Key == nil {
-			slog.Warn("agent: skipping unusable key from the device", "index", i, "error", e.Err)
+			slog.Warn("agent: skipping unusable key from the device", "index", i, "type", e.Type, "error", e.Err)
+			continue
+		}
+		if id, err := identity(e.Key); err == nil && !a.visible(id) {
 			continue
 		}
 		if err := a.keyring.Add(*e.Key); err != nil {
@@ -207,6 +244,14 @@ func (a *Agent) install(entries []store.Entry) {
 	// An empty device is read again on the next request, as keys may have
 	// been added from the command line meanwhile.
 	a.loaded = len(entries) > 0
+}
+
+// visible tells whether a key removed by ssh-add is hidden. Called with mu held.
+func (a *Agent) visible(id []byte) bool {
+	if a.hidden[string(id)] {
+		return false
+	}
+	return !a.hideAll || a.shown[string(id)]
 }
 
 // List returns the keys that can sign. A device that cannot be read gives an
@@ -245,16 +290,37 @@ func (a *Agent) Signers() ([]ssh.Signer, error) {
 	return a.keyring.Signers()
 }
 
-var errConstraint = errors.New("key constraints (lifetime, confirmation, extensions) are not supported: " +
-	"the key would be stored on the device without them")
+var errConstraint = errors.New("key constraints (lifetime, confirmation, extensions) are not supported, " +
+	"except a lifetime that outlasts a certificate: the key would be stored on the device without them")
+
+// certLifetimeSlack absorbs the delay between ssh-add computing a lifetime
+// and the agent receiving it.
+const certLifetimeSlack = 30 * time.Second
+
+// lifetimeCoversCert reports whether the lifetime of key ends no earlier than
+// its certificate. ssh-add attaches such a lifetime to every certificate with
+// a limited validity; keeping the certificate stored past it extends nothing,
+// as it is useless once expired.
+func lifetimeCoversCert(key agent.AddedKey, now time.Time) bool {
+	cert := key.Certificate
+	if key.LifetimeSecs == 0 || cert == nil || cert.ValidBefore == ssh.CertTimeInfinity || cert.ValidBefore > math.MaxInt64 {
+		return false
+	}
+	end := now.Add(time.Duration(key.LifetimeSecs)*time.Second + certLifetimeSlack)
+	return !end.Before(time.Unix(int64(cert.ValidBefore), 0))
+}
 
 // Add stores the key on the device, then makes it usable. The device is read
 // again just before writing, so that keys added elsewhere meanwhile are kept;
 // a key already there is not stored twice.
 func (a *Agent) Add(key agent.AddedKey) error {
-	if key.LifetimeSecs != 0 || key.ConfirmBeforeUse || len(key.ConstraintExtensions) > 0 {
+	if key.ConfirmBeforeUse || len(key.ConstraintExtensions) > 0 {
 		return errConstraint
 	}
+	if key.LifetimeSecs != 0 && !lifetimeCoversCert(key, time.Now()) {
+		return errConstraint
+	}
+	key.LifetimeSecs = 0
 	blob, err := store.MarshalAddedKey(key)
 	if err != nil {
 		return err
@@ -295,6 +361,10 @@ func (a *Agent) Add(key agent.AddedKey) error {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	delete(a.hidden, string(id))
+	if a.hideAll {
+		a.shown[string(id)] = true
+	}
 	a.install(entries)
 	return nil
 }
@@ -324,15 +394,21 @@ func contains(entries []store.Entry, id []byte) bool {
 	return false
 }
 
-// Remove forgets a key until the keys are read again from the device, after
-// inactivity. The device is left unchanged.
+// Remove forgets a key until the keys expire after inactivity, or until it is
+// added again. The device is left unchanged.
 func (a *Agent) Remove(key ssh.PublicKey) error {
 	a.start()
 	defer a.done()
 	_ = a.ensureLoaded()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.keyring.Remove(key)
+	if err := a.keyring.Remove(key); err != nil {
+		return err
+	}
+	id := string(key.Marshal())
+	a.hidden[id] = true
+	delete(a.shown, id)
+	return nil
 }
 
 // RemoveAll forgets every key, like Remove. Erasing the device from ssh-add
@@ -344,6 +420,9 @@ func (a *Agent) RemoveAll() error {
 	defer a.mu.Unlock()
 	a.keyring = newKeyring()
 	a.loaded = true
+	a.hideAll = true
+	clear(a.hidden)
+	clear(a.shown)
 	return nil
 }
 

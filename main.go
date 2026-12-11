@@ -81,7 +81,7 @@ func main() {
 	app.VarOpt("d duration", &timeoutClearKeys, "How long you want the agent to keep keys into memory (default to 15min)")
 	mcURL = app.StringOpt("m moolticute_url", moolticute.DefaultURL, "Use a different url for connecting to moolticute")
 	debugOpt = app.BoolOpt("debug", false, "Add debug logs to stderr, or to --log-file on Unix")
-	outputProgress = app.BoolOpt("p output_progress", false, "Used by moolticute GUI")
+	outputProgress = app.BoolOpt("p output_progress", false, "Print the device progress for the Moolticute GUI (cli command only)")
 	app.VarOpt("timeout", &requestTimeout, "How long to wait for Moolticute and the device, approval on the device included (default to 3min)")
 
 	setupPlatformOpts(app)
@@ -100,7 +100,7 @@ func main() {
 			if *listFingerprints {
 				action = listPubFinger
 			}
-			fail(listKeysCommand(os.Stdout, os.Stderr, newClient(), action, *keyNumber))
+			fail(listKeysCommand(os.Stdout, os.Stderr, newClient(false), action, *keyNumber))
 		}
 	})
 
@@ -111,24 +111,29 @@ func main() {
 
 		cmd.Action = func() {
 			setupLogger()
-			fail(listKeysCommand(os.Stdout, os.Stderr, newClient(), listPrivKey, *keyNumber))
+			fail(listKeysCommand(os.Stdout, os.Stderr, newClient(false), listPrivKey, *keyNumber))
 		}
 	})
 
 	app.Command("delete", "Remove and delete a key from the device", func(cmd *cli.Cmd) {
 		var (
-			keyNumber = cmd.IntArg("KEYNUM", 0, "Select which key to delete")
+			keyNumber = cmd.IntArg("KEYNUM", 0, "Select which key to delete, -1 for all")
 			allKeys   = cmd.BoolOpt("a all", false, "Remove all keys")
+			yes       = cmd.BoolOpt("y yes", false, "Remove all keys without asking for a confirmation")
 		)
 
-		cmd.Spec = "KEYNUM | --all"
+		cmd.Spec = "[--yes] (KEYNUM | --all)"
 
 		cmd.Action = func() {
 			setupLogger()
 			if *allKeys {
 				*keyNumber = -1
 			}
-			fail(delKeysCommand(os.Stdout, os.Stderr, newClient(), *keyNumber))
+			opts := delOpts{yes: *yes}
+			if haveTerminal() {
+				opts.confirm = askTerminal
+			}
+			fail(delKeysCommand(os.Stdout, os.Stderr, newClient(false), *keyNumber, opts))
 		}
 	})
 
@@ -143,7 +148,7 @@ func main() {
 
 		cmd.Action = func() {
 			setupLogger()
-			fail(addKeysCommand(os.Stdout, os.Stderr, newClient(), *keysFilename, addOpts{init: *initDevice, confirm: confirmInit}))
+			fail(addKeysCommand(os.Stdout, os.Stderr, newClient(false), *keysFilename, addOpts{init: *initDevice, confirm: confirmInit}))
 		}
 	})
 
@@ -156,13 +161,13 @@ func main() {
 
 		cmd.Action = func() {
 			setupLogger()
-			fail(doCliAction(os.Stdout, os.Stderr, newClient(), *cliAction, *keyNumber, []string{*keyFilename}))
+			fail(doCliAction(os.Stdout, os.Stderr, newClient(*outputProgress), *cliAction, *keyNumber, []string{*keyFilename}))
 		}
 	})
 
 	app.Action = func() {
 		setupLogger()
-		a := mcagent.New(newClient(), time.Duration(timeoutClearKeys))
+		a := mcagent.New(newClient(false), time.Duration(timeoutClearKeys))
 		defer a.Close()
 		if err := runAgent(a); err != nil {
 			exit(err, exitCode(err))
@@ -174,9 +179,11 @@ func main() {
 	}
 }
 
-func newClient() *moolticute.Client {
+// progress is only honoured by the cli command: elsewhere stdout carries the
+// result, which the progress lines would mix with.
+func newClient(progress bool) *moolticute.Client {
 	c := &moolticute.Client{URL: *mcURL, Timeout: time.Duration(requestTimeout)}
-	if *outputProgress {
+	if progress {
 		c.Progress = os.Stdout
 	}
 	return c

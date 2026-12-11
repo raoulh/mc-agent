@@ -255,7 +255,9 @@ ssh-add -L                    # public keys
   (`-d/--duration`) or when the agent restarts. To delete from the device, use
   `mc-agent delete`.
 - `ssh-add -t` (lifetime) and `-c` (confirm) are refused. Use `-d/--duration`
-  for the memory lifetime.
+  for the memory lifetime. The one exception is the lifetime `ssh-add` attaches
+  by itself to a certificate with a limited validity: it is accepted when it
+  ends no earlier than the certificate, which is stored like any other key.
 - When the device cannot tell whether it already holds keys (see
   [First key and data safety](#first-key-and-data-safety)), `ssh-add` is refused
   and nothing is written. Store the first key with `mc-agent add --init`.
@@ -273,17 +275,25 @@ mc-agent delete 2                              # remove key number 2 from the de
 mc-agent delete --all                          # remove every key from the device
 ```
 
-`delete --all` writes an empty list without reading the device first, so it
-works even when the keys cannot be read. A locked device still fails (exit
-code 4).
+`delete --all` (or `delete -- -1`) asks for a confirmation on the terminal;
+`--yes` skips it. Without a terminal and without `--yes` it stops with exit
+code 2; answering no prints `Aborted, nothing deleted.` and exits with code 1.
+It writes an empty list without reading the device first, so it works even
+when the keys cannot be read. A locked device still fails (exit code 4).
 
 Errors are printed on stderr, prefixed with `✘` or `Error:`; results go to
 stdout. `mc-agent --version` prints `mc-agent <version>`.
 
-Key numbers are the ones shown by `mc-agent public`. Keys that mc-agent cannot
-parse (for example a type added by a later version) are kept on the device and
-are not numbered. `mc-agent private` prints an unprotected private key: redirect
-it to a safe place.
+Key numbers are the positions on the device, as shown by `mc-agent public`. An
+entry that mc-agent cannot use (for example a type added by a later version)
+keeps its number: it is listed as `<type> - unsupported key, kept on the
+device` with a warning on stderr, `public N` and `private N` refuse it, and
+`delete N` removes it. Deleting or adding a key leaves every other entry byte
+for byte as it was. `mc-agent private` prints an unprotected private key:
+redirect it to a safe place.
+
+In `public` and `public -l`, control characters in a comment are printed as
+`?`, so a key cannot send escape sequences to the terminal.
 
 A key file takes its comment from the OpenSSH container, or from the `.pub`
 file next to it. Certificates are stored with their key. A key that is already
@@ -302,6 +312,21 @@ Moolticute runs `mc-agent cli` and reads one line of JSON on stdout: an array of
 is the same as in the other modes. `cli -c add` never asks for confirmation:
 when the device cannot tell whether it holds keys, it refuses, whatever the
 terminal.
+
+- Element `i` of the `list` array is entry `i` of the device. An entry that
+  mc-agent cannot use is replaced by
+  `{"PublicKey": "<type> - unsupported key, kept on the device", "PrivateKey": "", "Fingerprint": ""}`
+  and reported on stderr; the comment in the JSON is not altered.
+- `cli -c delete --num=N` removes entry `N`; `--num=-1` removes every entry,
+  without confirmation; any other negative number is a usage error (exit
+  code 2) and nothing is written. The number is the position at the time of
+  the `list`: if the device changed since (a key added or deleted elsewhere),
+  it may designate another key. List again before deleting.
+- When the device cannot tell whether it holds keys, `cli -c list` prints `[]`
+  with exit code 0 and the warning goes to stderr; the GUI shows an empty list.
+- `-p`/`--output_progress`, placed before `cli`, also prints the device
+  progress messages on stdout, one JSON object per line, before the result. It
+  is ignored by the other commands, whose stdout carries their result.
 
 ## First key and data safety
 

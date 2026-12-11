@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"unicode"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/term"
@@ -86,7 +87,8 @@ func exitCode(err error) int {
 	return exitError
 }
 
-// keyList holds the device entries; only those with a parsed key are numbered.
+// keyList holds the device entries in device order. Keys are numbered by
+// their position on the device, so an unusable entry keeps its number.
 type keyList []store.Entry
 
 func (l keyList) usable() []store.Entry {
@@ -99,20 +101,6 @@ func (l keyList) usable() []store.Entry {
 	return out
 }
 
-// remove drops the n-th usable entry, keeping every other entry in place.
-func (l keyList) remove(n int) keyList {
-	for i, e := range l {
-		if e.Key == nil {
-			continue
-		}
-		if n == 0 {
-			return slices.Delete(slices.Clone(l), i, i+1)
-		}
-		n--
-	}
-	return l
-}
-
 func loadKeys(node store.Node) (keyList, error) {
 	entries, err := store.Load(context.Background(), node)
 	if err != nil {
@@ -120,32 +108,80 @@ func loadKeys(node store.Node) (keyList, error) {
 	}
 	for i, e := range entries {
 		if e.Key == nil {
-			slog.Warn("cannot read key from the device", "index", i, "type", e.Type, "error", e.Err)
+			slog.Debug("cannot read key from the device", "index", i, "type", e.Type, "error", e.Err)
 		}
 	}
 	slog.Debug("keys loaded from the device", "count", len(entries))
 	return entries, nil
 }
 
-func toJSON(l keyList) ([]jsonKey, error) {
-	out := make([]jsonKey, 0)
-	for i, e := range l.usable() {
-		pub, err := store.AgentKey(e.Key)
-		if err != nil {
-			return out, fmt.Errorf("Failed to get pub key for key #%d: %w", i, err)
+// sanitize replaces the control characters a key comment may carry, so that
+// printing it cannot drive the terminal.
+func sanitize(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r >= 0x7f && r <= 0x9f {
+			return '?'
 		}
-		block, err := keyfile.PEM(e.Key.PrivateKey, e.Key.Comment)
-		if err != nil {
-			slog.Warn("cannot encode private key", "index", i, "error", err)
-			continue
-		}
-		out = append(out, jsonKey{
-			PublicKey:   pub.String(),
-			Fingerprint: store.Fingerprint(pub) + " " + pub.Comment + " (" + pub.Format + ")",
-			PrivateKey:  string(pem.EncodeToMemory(block)),
-		})
+		return r
+	}, s)
+}
+
+const unsupportedSuffix = " - unsupported key, kept on the device"
+
+// placeholder stands for an entry that cannot be shown. The GUI reads the
+// first word of PublicKey as the type and the words after the second as the
+// comment, and deletes by position: the entry must keep its slot.
+// entryType is a single printable word: the GUI splits PublicKey on spaces.
+func entryType(typ string) string {
+	if typ == "" || strings.ContainsFunc(typ, unicode.IsSpace) {
+		return "unknown"
 	}
-	return out, nil
+	return sanitize(typ)
+}
+
+func placeholder(typ string) jsonKey {
+	return jsonKey{PublicKey: entryType(typ) + unsupportedSuffix}
+}
+
+func isPlaceholder(k jsonKey) bool { return k.PrivateKey == "" }
+
+// toJSON returns one element per device entry. warn receives the entries
+// replaced by a placeholder; it may be nil.
+func toJSON(l keyList, warn io.Writer) []jsonKey {
+	out := make([]jsonKey, 0, len(l))
+	for i, e := range l {
+		k, err := entryJSON(e)
+		if err != nil {
+			if warn != nil {
+				fmt.Fprintf(warn, "Warning: key #%d (%s) cannot be used: %s\n", i, entryType(e.Type), sanitize(err.Error()))
+			}
+			k = placeholder(e.Type)
+		}
+		out = append(out, k)
+	}
+	return out
+}
+
+func entryJSON(e store.Entry) (jsonKey, error) {
+	if e.Key == nil {
+		if e.Err == nil {
+			return jsonKey{}, errors.New("unreadable key")
+		}
+		return jsonKey{}, e.Err
+	}
+	pub, err := store.AgentKey(e.Key)
+	if err != nil {
+		return jsonKey{}, fmt.Errorf("public key: %w", err)
+	}
+	block, err := keyfile.PEM(e.Key.PrivateKey, e.Key.Comment)
+	if err != nil {
+		return jsonKey{}, fmt.Errorf("private key export: %w", err)
+	}
+	return jsonKey{
+		PublicKey:   pub.String(),
+		Fingerprint: store.Fingerprint(pub) + " " + pub.Comment + " (" + pub.Format + ")",
+		PrivateKey:  string(pem.EncodeToMemory(block)),
+	}, nil
 }
 
 // listKeys shows an ambiguous read as an empty device, with a warning:
@@ -159,7 +195,7 @@ func listKeys(errOut io.Writer, node store.Node) ([]jsonKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	return toJSON(l)
+	return toJSON(l, errOut), nil
 }
 
 func marshalJSON(keys []jsonKey) string {
@@ -205,11 +241,7 @@ func keysOrError(l keyList, err error, format string) (string, error) {
 	if err != nil {
 		return jsonError(fmt.Sprintf(format, err)), err
 	}
-	keys, err := toJSON(l)
-	if err != nil {
-		return jsonError(fmt.Sprintf("Failed to parse key: %v", err)), err
-	}
-	return marshalJSON(keys), nil
+	return marshalJSON(toJSON(l, nil)), nil
 }
 
 type listAction int
@@ -238,23 +270,32 @@ func listKeysCommand(out, errOut io.Writer, node store.Node, action listAction, 
 		return nil
 	}
 
+	// Comments come from the device: only the PEM output is left as is,
+	// since its comment is encoded.
 	field := func(k jsonKey) string {
-		switch action {
-		case listPubFinger:
-			return k.Fingerprint
-		case listPrivKey:
+		switch {
+		case isPlaceholder(k):
+			return k.PublicKey
+		case action == listPubFinger:
+			return sanitize(k.Fingerprint)
+		case action == listPrivKey:
 			return k.PrivateKey
 		}
-		return k.PublicKey
+		return sanitize(k.PublicKey)
 	}
 
 	if keyNum >= 0 {
+		if isPlaceholder(keys[keyNum]) {
+			err := fmt.Errorf("key %d cannot be used: %s", keyNum, keys[keyNum].PublicKey)
+			fmt.Fprintln(errOut, "Error:", err)
+			return err
+		}
 		fmt.Fprintf(out, "%s\n", field(keys[keyNum]))
 		return nil
 	}
 	for i, k := range keys {
 		if action == listPrivKey {
-			fmt.Fprintf(out, "Private key %d:\n%s\n", i, k.PrivateKey)
+			fmt.Fprintf(out, "Private key %d:\n%s\n", i, field(k))
 		} else {
 			fmt.Fprintf(out, "[%d]: %s\n", i, field(k))
 		}
@@ -262,7 +303,29 @@ func listKeysCommand(out, errOut io.Writer, node store.Node, action listAction, 
 	return nil
 }
 
-func delKeysCommand(out, errOut io.Writer, node store.Node, keyNum int) error {
+// delOpts guards the deletion of every key, which cannot be undone.
+type delOpts struct {
+	yes bool
+	// confirm asks the user; nil means nobody can answer.
+	confirm func(prompt string) bool
+}
+
+const deleteAllPrompt = "Delete every SSH key stored on the device? This cannot be undone. [y/N] "
+
+var errAborted = errors.New("aborted, nothing deleted")
+
+func delKeysCommand(out, errOut io.Writer, node store.Node, keyNum int, opts delOpts) error {
+	if keyNum == -1 && !opts.yes {
+		if opts.confirm == nil {
+			err := fmt.Errorf("%w: deleting every key needs a confirmation: run it from a terminal, or pass --yes", errUsage)
+			fmt.Fprintln(errOut, "Error:", err)
+			return err
+		}
+		if !opts.confirm(deleteAllPrompt) {
+			fmt.Fprintln(errOut, "Aborted, nothing deleted.")
+			return errAborted
+		}
+	}
 	if _, err := delKeys(node, keyNum); err != nil {
 		fmt.Fprintln(errOut, "Failed to delete key:", err)
 		return err
@@ -271,12 +334,15 @@ func delKeysCommand(out, errOut io.Writer, node store.Node, keyNum int) error {
 	return nil
 }
 
-// delKeys removes the keyNum-th key, or every key when keyNum is negative,
-// and returns the keys left on the device. Erasing every key needs no read:
-// nothing on the device is meant to survive it.
+// delKeys removes the entry at position keyNum on the device, or every entry
+// when keyNum is -1, and returns the entries left. Erasing every key needs no
+// read: nothing on the device is meant to survive it.
 func delKeys(node store.Node, keyNum int) (keyList, error) {
 	ctx := context.Background()
-	if keyNum < 0 {
+	if keyNum < -1 {
+		return nil, fmt.Errorf("%w: invalid key number %d, -1 deletes every key", errUsage, keyNum)
+	}
+	if keyNum == -1 {
 		if err := store.Save(ctx, node, nil); err != nil {
 			return nil, fmt.Errorf("Failed to remove all keys: %w", err)
 		}
@@ -287,10 +353,10 @@ func delKeys(node store.Node, keyNum int) (keyList, error) {
 	if err != nil {
 		return nil, fmt.Errorf("Failed to load keys from Moolticute: %w\n", err)
 	}
-	if n := len(l.usable()); keyNum >= n {
-		return l, fmt.Errorf("Error: %d is out of range. Only %d keys available.", keyNum, n)
+	if keyNum >= len(l) {
+		return l, fmt.Errorf("Error: %d is out of range. Only %d keys available.", keyNum, len(l))
 	}
-	l = l.remove(keyNum)
+	l = slices.Delete(slices.Clone(l), keyNum, keyNum+1)
 	if err := store.Save(ctx, node, l); err != nil {
 		return l, fmt.Errorf("Failed to remove key from moolticute: %w", err)
 	}
@@ -331,13 +397,18 @@ func (o addOpts) mayInit() bool {
 	return o.init || (o.confirm != nil && o.confirm(initPrompt))
 }
 
+func haveTerminal() bool {
+	return term.IsTerminal(int(os.Stdin.Fd())) //nolint:gosec // file descriptors fit in an int
+}
+
+func askTerminal(prompt string) bool {
+	return askYesNo(os.Stdin, os.Stderr, prompt)
+}
+
 // confirmInit asks on the terminal. Without one there is nobody to answer,
 // which counts as no.
-var confirmInit = func(prompt string) bool {
-	if !term.IsTerminal(int(os.Stdin.Fd())) { //nolint:gosec // file descriptors fit in an int
-		return false
-	}
-	return askYesNo(os.Stdin, os.Stderr, prompt)
+func confirmInit(prompt string) bool {
+	return haveTerminal() && askTerminal(prompt)
 }
 
 func askYesNo(in io.Reader, out io.Writer, prompt string) bool {

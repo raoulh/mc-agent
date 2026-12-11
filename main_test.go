@@ -152,7 +152,7 @@ func TestCLIPrivateSelectsUsableKey(t *testing.T) {
 
 func TestCLIDeleteAll(t *testing.T) {
 	srv := device(t, "all")
-	_, errOut, code := run(t, "-m", srv.URL(), "delete", "--all")
+	_, errOut, code := run(t, "-m", srv.URL(), "delete", "--yes", "--all")
 	if code != 0 {
 		t.Fatalf("exit %d, stderr %q", code, errOut)
 	}
@@ -227,5 +227,21 @@ func TestCLIVersion(t *testing.T) {
 	}
 	if n := len(srv.Requests()); n != 0 {
 		t.Errorf("--version talked to Moolticute: %d requests", n)
+	}
+}
+
+// Progress lines would corrupt the output of every command but cli.
+func TestProgressOnlyInCLIMode(t *testing.T) {
+	srv := device(t, "all")
+	srv.Preamble(mctest.Progress("working"))
+
+	out, _, code := run(t, "-m", srv.URL(), "-p", "public", "-l")
+	if code != 0 || strings.Contains(out, "progress") {
+		t.Errorf("public: exit %d, stdout %q", code, out)
+	}
+	out, _, code = run(t, "-m", srv.URL(), "-p", "cli", "-c", "list")
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	if code != 0 || len(lines) < 2 || !strings.Contains(lines[0], `"progress"`) || !strings.HasPrefix(lines[len(lines)-1], `[{"PublicKey"`) {
+		t.Errorf("cli: exit %d, stdout %q", code, out)
 	}
 }
