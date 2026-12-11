@@ -1,48 +1,59 @@
 # init
 
-## Systemd
+Ways to run `mc-agent` as a long-lived SSH agent. Install the binary first,
+for example `go install github.com/raoulh/mc-agent@latest` then
+`install -D "$(go env GOPATH)/bin/mc-agent" ~/.local/bin/mc-agent`
+(the files below expect `~/.local/bin/mc-agent`; edit `ExecStart` or
+`ProgramArguments` if it lives elsewhere).
 
-It is possible to start moolticute_ssh-agent with systemd user.
-To do so, copy the [`moolticute-ssh-agent.service`](mc-agent.service) file
-to `~/.config/systemd/user/moolticute-ssh-agent.service`
+For a plain shell session without a service manager, source
+[`contrib/shell/mc-agent.sh`](../contrib/shell/mc-agent.sh) (bash, zsh) or
+[`contrib/shell/mc-agent.fish`](../contrib/shell/mc-agent.fish) from your shell
+startup file. They start the agent in the background on first use and reuse it
+afterwards.
 
-### Start service
+## systemd (Linux)
 
-Enable and start the service with
-
-```console
-systemctl --user enable --now moolticute-ssh-agent
-```
-
-The agent will be started immediately and automatically with your session.
-
-### Environment variable
-
-You also need to export the corresponding env var to let other software use the agent. Add `export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/moolticute-ssh-agent.socket"` to your shell startup file (`~/.bashrc` or `~/.zshrc`) or set that env var in your desktop environment configuration.
-
-## Launchctl
-
-Copy the [`com.themooltipass.moolticute-ssh-agent.plist`](com.themooltipass.moolticute-ssh-agent.plist) file to `~/Library/LaunchAgents/com.themooltipass.moolticute-ssh-agent.plist`, replacing instances of `{{ user }}` with your username.
+Copy [`mc-agent.service`](mc-agent.service) to
+`~/.config/systemd/user/mc-agent.service`, then:
 
 ```console
-sed "s/{{ user }}/$USER/g" com.themooltipass.moolticute-ssh-agent.plist > ~/Library/LaunchAgents/com.themooltipass.moolticute-ssh-agent.plist
+systemctl --user daemon-reload
+systemctl --user enable --now mc-agent
 ```
 
-### Load
+The agent listens on `$XDG_RUNTIME_DIR/moolticute-ssh-agent.socket` and is
+restarted on failure. Point SSH at it from your shell startup file or desktop
+environment:
 
-Load the service to start on boot
+```sh
+export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/moolticute-ssh-agent.socket"
+```
+
+Logs: `journalctl --user -u mc-agent`.
+
+## launchd (macOS)
+
+The plist is a template: `{{ user }}` is replaced by your user name, and
+`ProgramArguments` expects `/Users/<user>/.local/bin/mc-agent`.
 
 ```console
-launchctl load -w ~/Library/LaunchAgents/com.themooltipass.moolticute-ssh-agent.plist
+sed "s/{{ user }}/$USER/g" com.themooltipass.moolticute-ssh-agent.plist \
+    > ~/Library/LaunchAgents/com.themooltipass.moolticute-ssh-agent.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.themooltipass.moolticute-ssh-agent.plist
 ```
 
-Start the service
+The agent listens on `~/Library/Caches/moolticute-ssh-agent.socket`:
+
+```sh
+export SSH_AUTH_SOCK="$HOME/Library/Caches/moolticute-ssh-agent.socket"
+```
+
+GUI applications do not read your shell startup files; set the variable for
+them with `launchctl setenv SSH_AUTH_SOCK "$HOME/Library/Caches/moolticute-ssh-agent.socket"`.
+
+Logs: `~/Library/Logs/moolticute-ssh-agent.log`. To stop and unload:
 
 ```console
-launchctl start com.themooltipass.moolticute-ssh-agent
+launchctl bootout "gui/$(id -u)/com.themooltipass.moolticute-ssh-agent"
 ```
-
-### Environment
-
-Add `$SSH_AUTH_SOCK=$HOME/Library/Application Support/moolticute-ssh-agent.socket`
-to your shell configuration or desktop environment to use the agent.
