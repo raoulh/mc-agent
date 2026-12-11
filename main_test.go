@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -109,17 +110,31 @@ func TestCLIGoldens(t *testing.T) {
 func TestPrivateAllGolden(t *testing.T) {
 	srv := device(t, "all")
 	var out bytes.Buffer
-	listKeysCommand(&out, &moolticute.Client{URL: srv.URL()}, listPrivKey, -1)
+	if err := listKeysCommand(&out, io.Discard, &moolticute.Client{URL: srv.URL()}, listPrivKey, -1); err != nil {
+		t.Fatal(err)
+	}
 	if want := fixture(t, "golden/private_all.txt"); out.String() != want {
 		t.Errorf("stdout differs from private_all.txt:\n%s", out.String())
 	}
 }
 
-func TestCLIListUnreachableDevice(t *testing.T) {
-	srv := mctest.New(t)
-	out, _, code := run(t, "-m", srv.URL(), "cli", "-c", "list")
-	if code != 0 || out != "[]\n" {
-		t.Errorf("exit %d, stdout %q", code, out)
+// A BLE proves the node is missing; a Mini cannot, and the list says so.
+func TestCLIListMissingNode(t *testing.T) {
+	for _, tc := range []struct {
+		hw   string
+		warn bool
+	}{{"ble", false}, {"mini", true}} {
+		t.Run(tc.hw, func(t *testing.T) {
+			srv := mctest.New(t)
+			srv.SetHardware(tc.hw)
+			out, errOut, code := run(t, "-m", srv.URL(), "cli", "-c", "list")
+			if code != 0 || out != "[]\n" {
+				t.Errorf("exit %d, stdout %q", code, out)
+			}
+			if got := strings.Contains(errOut, "Warning:"); got != tc.warn {
+				t.Errorf("warning on stderr: %v, want %v (%q)", got, tc.warn, errOut)
+			}
+		})
 	}
 }
 
@@ -129,9 +144,9 @@ func TestCLIPrivateSelectsUsableKey(t *testing.T) {
 	if !strings.Contains(out, "PRIVATE KEY-----") {
 		t.Fatalf("no PEM output: %q", out)
 	}
-	out, _, _ = run(t, "-m", srv.URL(), "public", "7")
-	if !strings.Contains(out, "out of range") {
-		t.Errorf("out of range index accepted: %q", out)
+	out, errOut, _ := run(t, "-m", srv.URL(), "public", "7")
+	if out != "" || !strings.Contains(errOut, "out of range") {
+		t.Errorf("out of range index accepted: stdout %q, stderr %q", out, errOut)
 	}
 }
 
@@ -157,9 +172,9 @@ func TestCLIAddThenDelete(t *testing.T) {
 		t.Errorf("stored node differs from the legacy encoding")
 	}
 
-	out, _, _ = run(t, "-m", srv.URL(), "add", key)
-	if !strings.Contains(out, "already in the keychain") {
-		t.Errorf("duplicate add not reported: %q", out)
+	out, errOut, _ = run(t, "-m", srv.URL(), "add", key)
+	if out != "" || !strings.Contains(errOut, "already in the keychain") {
+		t.Errorf("duplicate add not reported on stderr: stdout %q, stderr %q", out, errOut)
 	}
 	if n := len(srv.Received()); n != 1 {
 		t.Errorf("duplicate add wrote the device: %d writes", n)
@@ -177,9 +192,12 @@ func TestCLIAddThenDelete(t *testing.T) {
 func TestCLIAddUnreadableDevice(t *testing.T) {
 	srv := device(t, "all")
 	srv.FailWith("device locked")
-	out, _, _ := run(t, "-m", srv.URL(), "add", filepath.Join(legacyDir, "keys", "ed25519"))
-	if strings.Contains(out, "Key added successfully") || len(srv.Received()) != 0 {
-		t.Errorf("add went through an unreadable device: %q", out)
+	out, _, code := run(t, "-m", srv.URL(), "add", filepath.Join(legacyDir, "keys", "ed25519"))
+	if code != exitRefused || strings.Contains(out, "Key added successfully") {
+		t.Errorf("add went through an unreadable device: exit %d, %q", code, out)
+	}
+	if slices.Contains(srv.Requests(), "set_data_node") {
+		t.Errorf("device written: %q", srv.Requests())
 	}
 	srv.Succeed()
 	if got, _ := srv.Node(store.Service); got != nodeFixture(t, "all") {
@@ -197,9 +215,17 @@ func TestCLIJSONErrors(t *testing.T) {
 
 func TestCLIVersion(t *testing.T) {
 	srv := mctest.New(t)
-	// mow.cli only honours --version as the first argument.
-	out, errOut, _ := run(t, "--version", "-m", srv.URL())
-	if !strings.Contains(out+errOut, "mc-agent test") {
-		t.Errorf("version not printed: stdout %q stderr %q", out, errOut)
+	for _, args := range [][]string{
+		{"--version", "-m", srv.URL()},
+		{"-m", srv.URL(), "--version"},
+		{"-m", srv.URL(), "cli", "-c", "list", "--version"},
+	} {
+		out, errOut, code := run(t, args...)
+		if code != 0 || out != "mc-agent test\n" || errOut != "" {
+			t.Errorf("%q: exit %d, stdout %q, stderr %q", args, code, out, errOut)
+		}
+	}
+	if n := len(srv.Requests()); n != 0 {
+		t.Errorf("--version talked to Moolticute: %d requests", n)
 	}
 }

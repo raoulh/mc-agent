@@ -86,13 +86,26 @@ func sshTool(t *testing.T, env []string, stdin string, name string, args ...stri
 	return string(out)
 }
 
-// startAgent runs mc-agent on a socket of dir, talking to srv.
-func startAgent(t *testing.T, dir string, srv *mctest.Server) (sock string, stderr *lockedBuffer) {
+// socketDir returns a directory for a unix socket, whose path is limited to
+// ~104 bytes: t.TempDir() and a long TMPDIR are often too deep.
+func socketDir(t *testing.T) string {
 	t.Helper()
-	sock = filepath.Join(dir, "agent.sock")
-	if len(sock) >= 104 {
-		t.Fatalf("socket path too long for a unix socket: %s (set TMPDIR to a short directory)", sock)
+	dir, err := os.MkdirTemp("", "mce2e")
+	if err == nil && len(dir) > 64 {
+		_ = os.RemoveAll(dir)
+		dir, err = os.MkdirTemp("/tmp", "mce2e")
 	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+// startAgent runs mc-agent on its own socket, talking to srv.
+func startAgent(t *testing.T, srv *mctest.Server) (sock string, stderr *lockedBuffer) {
+	t.Helper()
+	sock = filepath.Join(socketDir(t), "agent.sock")
 	stderr = &lockedBuffer{}
 	cmd := exec.Command(binPath, "-m", srv.URL(), "--address="+sock, "--no-fork")
 	cmd.Stderr = stderr
@@ -113,12 +126,7 @@ func TestE2EPostQuantumKey(t *testing.T) {
 		t.Skip("this OpenSSH does not support " + ssh.KeyAlgoMLDSA44Ed25519)
 	}
 
-	// Unix socket paths are limited to ~104 bytes: t.TempDir() is often too deep.
-	dir, err := os.MkdirTemp("", "mce2e")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := t.TempDir()
 
 	// ssh-add refuses a private key readable by others; git does not keep the mode.
 	keyData, err := os.ReadFile(pqKey)
@@ -145,7 +153,7 @@ func TestE2EPostQuantumKey(t *testing.T) {
 	}
 
 	srv := mctest.New(t)
-	sock, agentErr := startAgent(t, dir, srv)
+	sock, agentErr := startAgent(t, srv)
 	env := e2eEnv(sock)
 
 	sshTool(t, env, "", "ssh-add", keyPath)
@@ -189,11 +197,7 @@ func TestE2EPostQuantumKey(t *testing.T) {
 	sshLogin(t, dir, sock, pubOnly, pubData)
 
 	// A new agent process reads the key back from the device.
-	dir2 := filepath.Join(dir, "second")
-	if err := os.Mkdir(dir2, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	sock2, _ := startAgent(t, dir2, srv)
+	sock2, _ := startAgent(t, srv)
 	if list := sshTool(t, e2eEnv(sock2), "", "ssh-add", "-l"); !strings.Contains(list, ssh.FingerprintSHA256(pub)) {
 		t.Errorf("key not reloaded from the device: %q", list)
 	}
@@ -251,4 +255,30 @@ func sshLogin(t *testing.T, dir, sock, pubOnly string, pubData []byte) {
 	if log := sshdLog.String(); !strings.Contains(log, "Accepted publickey") || !strings.Contains(log, ssh.FingerprintSHA256(pub)) {
 		t.Errorf("sshd did not accept the post-quantum key:\n%s", log)
 	}
+}
+
+// A Mini cannot prove its node is missing: ssh-add must not risk erasing
+// the keys it may hold.
+func TestE2EAddOnAmbiguousDevice(t *testing.T) {
+	keyPath := filepath.Join(t.TempDir(), "id_ed25519")
+	keyData, err := os.ReadFile(ed25519Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, keyData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv := mctest.New(t)
+	srv.SetHardware("mini")
+	sock, agentErr := startAgent(t, srv)
+
+	cmd := exec.Command("ssh-add", keyPath)
+	cmd.Env = e2eEnv(sock)
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("ssh-add accepted the key: %s", out)
+	}
+	if n := len(srv.Received()); n != 0 {
+		t.Errorf("device written %d times", n)
+	}
+	waitFor(t, "the agent warning", func() bool { return strings.Contains(agentErr.String(), "mc-agent add --init") })
 }

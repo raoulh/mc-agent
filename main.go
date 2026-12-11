@@ -20,6 +20,7 @@ const charAbort = "✘"
 
 var (
 	timeoutClearKeys = duration(15 * time.Minute)
+	requestTimeout   = duration(3 * time.Minute)
 	mcURL            *string
 	debugOpt         *bool
 	outputProgress   *bool
@@ -45,16 +46,43 @@ func exit(err error, code int) {
 	cli.Exit(code)
 }
 
+// fail exits with the code of err; the command already printed the message.
+func fail(err error) {
+	if err != nil {
+		cli.Exit(exitCode(err))
+	}
+}
+
+// versionRequested accepts --version anywhere, where mow.cli only honours it
+// first and prints it on stderr.
+func versionRequested(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "--version" {
+			return true
+		}
+	}
+	return false
+}
+
 func main() {
+	if versionRequested(os.Args[1:]) {
+		fmt.Println("mc-agent " + version)
+		return
+	}
+
 	app := cli.App("mc-agent", longHelpText)
 	app.Version("version", "mc-agent "+version)
 
-	app.Spec = "[-d][-m][--debug][-p]"
+	app.Spec = "[-d][-m][--debug][-p][--timeout]"
 
 	app.VarOpt("d duration", &timeoutClearKeys, "How long you want the agent to keep keys into memory (default to 15min)")
 	mcURL = app.StringOpt("m moolticute_url", moolticute.DefaultURL, "Use a different url for connecting to moolticute")
-	debugOpt = app.BoolOpt("debug", false, "Add debug log to stdout")
+	debugOpt = app.BoolOpt("debug", false, "Add debug logs to stderr, or to --log-file on Unix")
 	outputProgress = app.BoolOpt("p output_progress", false, "Used by moolticute GUI")
+	app.VarOpt("timeout", &requestTimeout, "How long to wait for Moolticute and the device, approval on the device included (default to 3min)")
 
 	setupPlatformOpts(app)
 
@@ -68,11 +96,11 @@ func main() {
 
 		cmd.Action = func() {
 			setupLogger()
+			action := listPublicKeys
 			if *listFingerprints {
-				listKeysCommand(os.Stdout, newClient(), listPubFinger, *keyNumber)
-			} else {
-				listKeysCommand(os.Stdout, newClient(), listPublicKeys, *keyNumber)
+				action = listPubFinger
 			}
+			fail(listKeysCommand(os.Stdout, os.Stderr, newClient(), action, *keyNumber))
 		}
 	})
 
@@ -83,7 +111,7 @@ func main() {
 
 		cmd.Action = func() {
 			setupLogger()
-			listKeysCommand(os.Stdout, newClient(), listPrivKey, *keyNumber)
+			fail(listKeysCommand(os.Stdout, os.Stderr, newClient(), listPrivKey, *keyNumber))
 		}
 	})
 
@@ -100,7 +128,7 @@ func main() {
 			if *allKeys {
 				*keyNumber = -1
 			}
-			delKeysCommand(os.Stdout, newClient(), *keyNumber)
+			fail(delKeysCommand(os.Stdout, os.Stderr, newClient(), *keyNumber))
 		}
 	})
 
@@ -109,12 +137,13 @@ func main() {
 			Name: "KEY",
 			Desc: "Private keys to import into the device",
 		})
+		initDevice := cmd.BoolOpt("init", false, "The device holds no SSH keys yet: store the keys even if Moolticute cannot tell whether it is empty")
 
-		cmd.Spec = "KEY..."
+		cmd.Spec = "[--init] KEY..."
 
 		cmd.Action = func() {
 			setupLogger()
-			addKeysCommand(os.Stdout, newClient(), *keysFilename)
+			fail(addKeysCommand(os.Stdout, os.Stderr, newClient(), *keysFilename, addOpts{init: *initDevice, confirm: confirmInit}))
 		}
 	})
 
@@ -127,7 +156,7 @@ func main() {
 
 		cmd.Action = func() {
 			setupLogger()
-			doCliAction(os.Stdout, newClient(), *cliAction, *keyNumber, []string{*keyFilename})
+			fail(doCliAction(os.Stdout, os.Stderr, newClient(), *cliAction, *keyNumber, []string{*keyFilename}))
 		}
 	})
 
@@ -136,7 +165,7 @@ func main() {
 		a := mcagent.New(newClient(), time.Duration(timeoutClearKeys))
 		defer a.Close()
 		if err := runAgent(a); err != nil {
-			exit(err, 1)
+			exit(err, exitCode(err))
 		}
 	}
 
@@ -146,7 +175,7 @@ func main() {
 }
 
 func newClient() *moolticute.Client {
-	c := &moolticute.Client{URL: *mcURL}
+	c := &moolticute.Client{URL: *mcURL, Timeout: time.Duration(requestTimeout)}
 	if *outputProgress {
 		c.Progress = os.Stdout
 	}

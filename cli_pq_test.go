@@ -125,8 +125,8 @@ func TestCLIAddTooLarge(t *testing.T) {
 	srv.SetNode(store.Service, node)
 
 	out, errOut, _ := run(t, "-m", srv.URL(), "add", pqKey)
-	if !strings.Contains(out, "keys too large for the device") {
-		t.Errorf("stdout %q", out)
+	if out != "" || !strings.Contains(errOut, "keys too large for the device") {
+		t.Errorf("stdout %q, stderr %q", out, errOut)
 	}
 	if strings.Contains(errOut, store.PostQuantumWarning) {
 		t.Error("warning printed although nothing was stored")

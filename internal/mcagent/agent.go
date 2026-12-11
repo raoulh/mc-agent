@@ -11,19 +11,23 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"slices"
 	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 
+	"github.com/raoulh/mc-agent/internal/moolticute"
 	"github.com/raoulh/mc-agent/internal/store"
 )
 
 var errLockUnsupported = errors.New("agent locking is not supported")
 
 // Agent implements agent.ExtendedAgent.
+//
+// Device I/O can wait minutes for a prompt on the device. It runs under io
+// only, so that requests served from memory never wait for it; mu guards the
+// in-memory state and is never held during I/O.
 type Agent struct {
 	node store.Node
 	ttl  time.Duration
@@ -31,13 +35,14 @@ type Agent struct {
 	// on --debug.
 	warn io.Writer
 
+	io sync.Mutex
+
 	mu      sync.Mutex
 	keyring agent.ExtendedAgent
-	// entries mirrors the device node, unusable entries included, so that
-	// writing it back never drops a key.
-	entries []store.Entry
 	loaded  bool
 	gen     uint64
+	busy    int
+	closed  bool
 	timer   *time.Timer
 }
 
@@ -109,55 +114,90 @@ func (a *Agent) Close() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.gen++
+	a.closed = true
 	if a.timer != nil {
 		a.timer.Stop()
 	}
 }
 
-// begin locks the agent, restarts the inactivity timer and loads the keys if
-// needed. The returned error is the load error, if any.
-func (a *Agent) begin() error {
+// start marks a request in progress: the keys cannot expire until done.
+func (a *Agent) start() {
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.gen++
-	gen := a.gen
+	a.busy++
 	if a.timer != nil {
 		a.timer.Stop()
 	}
-	// The generation check makes a timer that fired while we held the lock a no-op.
-	a.timer = time.AfterFunc(a.ttl, func() { a.expire(gen) })
-	if a.loaded {
-		return nil
+}
+
+// done arms the inactivity timer once the last request in progress ends, so
+// that a long device prompt does not count as inactivity.
+func (a *Agent) done() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.busy--
+	if a.busy > 0 || a.closed {
+		return
 	}
-	return a.load()
+	gen := a.gen
+	// The generation check makes a timer that fired during a request a no-op.
+	a.timer = time.AfterFunc(a.ttl, func() { a.expire(gen) })
 }
 
 func (a *Agent) expire(gen uint64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if gen != a.gen {
+	if gen != a.gen || a.busy > 0 {
 		return
 	}
 	slog.Debug("agent: forgetting keys after inactivity")
-	a.reset()
-}
-
-func (a *Agent) reset() {
-	a.entries = nil
 	a.keyring = newKeyring()
 	a.loaded = false
 }
 
-func (a *Agent) load() error {
+// ensureLoaded reads the keys from the device unless they are in memory.
+func (a *Agent) ensureLoaded() error {
+	a.mu.Lock()
+	loaded := a.loaded
+	a.mu.Unlock()
+	if loaded {
+		return nil
+	}
+	a.io.Lock()
+	defer a.io.Unlock()
+	a.mu.Lock()
+	loaded = a.loaded
+	a.mu.Unlock()
+	if loaded {
+		return nil
+	}
+	entries, err := a.read()
+	if err != nil {
+		return err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.install(entries)
+	return nil
+}
+
+func (a *Agent) read() ([]store.Entry, error) {
 	entries, err := store.Load(context.Background(), a.node)
 	if err != nil {
 		slog.Warn("agent: cannot load keys from the device", "error", err)
-		return err
+		return nil, err
 	}
-	a.reset()
-	a.entries = entries
+	slog.Debug("agent: keys loaded from the device", "count", len(entries))
+	return entries, nil
+}
+
+// install replaces the keys in memory with entries. Called with mu held.
+func (a *Agent) install(entries []store.Entry) {
+	a.keyring = newKeyring()
 	for i, e := range entries {
 		if e.Key == nil {
-			slog.Warn("agent: keeping unusable key from the device", "index", i, "error", e.Err)
+			slog.Warn("agent: skipping unusable key from the device", "index", i, "error", e.Err)
 			continue
 		}
 		if err := a.keyring.Add(*e.Key); err != nil {
@@ -167,14 +207,15 @@ func (a *Agent) load() error {
 	// An empty device is read again on the next request, as keys may have
 	// been added from the command line meanwhile.
 	a.loaded = len(entries) > 0
-	slog.Debug("agent: keys loaded from the device", "count", len(entries))
-	return nil
 }
 
 // List returns the keys that can sign. A device that cannot be read gives an
 // empty list, so that ssh falls back to other methods.
 func (a *Agent) List() ([]*agent.Key, error) {
-	_ = a.begin()
+	a.start()
+	defer a.done()
+	_ = a.ensureLoaded()
+	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.keyring.List()
 }
@@ -186,27 +227,34 @@ func (a *Agent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
 
 // SignWithFlags signs data, honouring the rsa-sha2 flags.
 func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
-	_ = a.begin()
+	a.start()
+	defer a.done()
+	_ = a.ensureLoaded()
+	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.keyring.SignWithFlags(key, data, flags)
 }
 
 // Signers returns signers for all the usable keys.
 func (a *Agent) Signers() ([]ssh.Signer, error) {
-	_ = a.begin()
+	a.start()
+	defer a.done()
+	_ = a.ensureLoaded()
+	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.keyring.Signers()
 }
 
-// Add stores the key on the device, then makes it usable. A key already
-// present is not stored twice.
-func (a *Agent) Add(key agent.AddedKey) error {
-	if err := a.begin(); err != nil {
-		a.mu.Unlock()
-		return fmt.Errorf("cannot read the device, not adding the key: %w", err)
-	}
-	defer a.mu.Unlock()
+var errConstraint = errors.New("key constraints (lifetime, confirmation, extensions) are not supported: " +
+	"the key would be stored on the device without them")
 
+// Add stores the key on the device, then makes it usable. The device is read
+// again just before writing, so that keys added elsewhere meanwhile are kept;
+// a key already there is not stored twice.
+func (a *Agent) Add(key agent.AddedKey) error {
+	if key.LifetimeSecs != 0 || key.ConfirmBeforeUse || len(key.ConstraintExtensions) > 0 {
+		return errConstraint
+	}
 	blob, err := store.MarshalAddedKey(key)
 	if err != nil {
 		return err
@@ -219,31 +267,35 @@ func (a *Agent) Add(key agent.AddedKey) error {
 	if err != nil {
 		return err
 	}
-	undo, err := keyringKey(key)
+	// The keyring rejects keys it cannot sign with: check before writing.
+	if err := newKeyring().Add(key); err != nil {
+		return err
+	}
+
+	a.start()
+	defer a.done()
+	a.io.Lock()
+	defer a.io.Unlock()
+	entries, err := a.read()
 	if err != nil {
-		return err
-	}
-	if a.contains(id) {
-		// Already on the device; it may have been removed from memory only.
-		return a.keyring.Add(key)
-	}
-	// The keyring rejects constraints it cannot honour: try it before
-	// writing to the device, and undo it if the write fails.
-	if err := a.keyring.Add(key); err != nil {
-		return err
-	}
-	entries := append(slices.Clone(a.entries), entry)
-	if err := store.Save(context.Background(), a.node, entries); err != nil {
-		if rerr := a.keyring.Remove(undo); rerr != nil {
-			slog.Warn("agent: cannot undo key addition", "error", rerr)
+		if errors.Is(err, moolticute.ErrAmbiguous) {
+			_, _ = fmt.Fprintln(a.warn, "mc-agent: not adding the key: the device does not tell whether it already "+
+				"holds keys, and writing could erase them. Store the first key with: mc-agent add --init <key>")
 		}
-		return fmt.Errorf("cannot store the key on the device: %w", err)
+		return fmt.Errorf("cannot read the device, not adding the key: %w", err)
 	}
-	a.entries = entries
-	a.loaded = true
-	if store.IsPostQuantum(entry.Type) {
-		_, _ = fmt.Fprintln(a.warn, "mc-agent: "+store.PostQuantumWarning)
+	if !contains(entries, id) {
+		entries = append(entries, entry)
+		if err := store.Save(context.Background(), a.node, entries); err != nil {
+			return fmt.Errorf("cannot store the key on the device: %w", err)
+		}
+		if store.IsPostQuantum(entry.Type) {
+			_, _ = fmt.Fprintln(a.warn, "mc-agent: "+store.PostQuantumWarning)
+		}
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.install(entries)
 	return nil
 }
 
@@ -260,16 +312,8 @@ func identity(k *agent.AddedKey) ([]byte, error) {
 	return pub.Marshal(), nil
 }
 
-// keyringKey is the public key under which the keyring indexes k.
-func keyringKey(k agent.AddedKey) (ssh.PublicKey, error) {
-	if k.Certificate != nil {
-		return k.Certificate, nil
-	}
-	return store.PublicKey(k.PrivateKey)
-}
-
-func (a *Agent) contains(id []byte) bool {
-	for _, e := range a.entries {
+func contains(entries []store.Entry, id []byte) bool {
+	for _, e := range entries {
 		if e.Key == nil {
 			continue
 		}
@@ -280,21 +324,26 @@ func (a *Agent) contains(id []byte) bool {
 	return false
 }
 
-// Remove forgets a key until the next load. The device is left unchanged.
+// Remove forgets a key until the keys are read again from the device, after
+// inactivity. The device is left unchanged.
 func (a *Agent) Remove(key ssh.PublicKey) error {
-	_ = a.begin()
+	a.start()
+	defer a.done()
+	_ = a.ensureLoaded()
+	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.keyring.Remove(key)
 }
 
-// RemoveAll erases every key from the device, then from memory.
+// RemoveAll forgets every key, like Remove. Erasing the device from ssh-add
+// -D would be too easy to do by mistake.
 func (a *Agent) RemoveAll() error {
+	a.start()
+	defer a.done()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if err := store.Save(context.Background(), a.node, nil); err != nil {
-		return fmt.Errorf("cannot erase the keys from the device: %w", err)
-	}
-	a.reset()
+	a.keyring = newKeyring()
+	a.loaded = true
 	return nil
 }
 

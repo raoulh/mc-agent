@@ -1,10 +1,13 @@
 // Package mctest is an in-memory Moolticute daemon for tests. It answers
-// get_data_node and set_data_node like the real WSServerCon.
+// get_data_node, set_data_node and data_node_exists like the real
+// WSServerCon, and pushes the device state on each new connection. By
+// default the device is an unlocked Mooltipass BLE.
 package mctest
 
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -29,11 +32,21 @@ type Server struct {
 	silent    bool
 	received  []string
 	requests  []string
+
+	hw          string
+	status      string
+	memoryMode  bool
+	noMemMgmt   bool
+	unplugged   bool
+	mute        bool
+	refuse      bool
+	noExists    bool
+	unplugOnReq bool
 }
 
 // New starts a server that is closed with the test.
 func New(t testing.TB) *Server {
-	s := &Server{nodes: map[string]string{}}
+	s := &Server{nodes: map[string]string{}, hw: "ble", status: "Unlocked"}
 	s.srv = httptest.NewServer(http.HandlerFunc(s.serve))
 	t.Cleanup(s.srv.Close)
 	return s
@@ -50,7 +63,7 @@ func (s *Server) SetNode(service, nodeData string) {
 }
 
 // ClearNode removes a service: get_data_node then fails, as on a device
-// without that node.
+// without that node, and data_node_exists answers false.
 func (s *Server) ClearNode(service string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -100,6 +113,75 @@ func (s *Server) Silent(on bool) {
 	s.silent = on
 }
 
+// SetHardware sets the hw_version pushed on connection: "ble" for a
+// Mooltipass BLE, anything else for a device that cannot prove a node is
+// missing.
+func (s *Server) SetHardware(hw string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hw = hw
+}
+
+// SetStatus sets the device status pushed on connection, e.g. "Locked".
+func (s *Server) SetStatus(status string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.status = status
+}
+
+// SetMemoryMode puts the device in memory management mode.
+func (s *Server) SetMemoryMode(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.memoryMode = on
+}
+
+// NoMemoryMgmt leaves memorymgmt_changed out of the greeting, as some
+// Moolticute versions do.
+func (s *Server) NoMemoryMgmt(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.noMemMgmt = on
+}
+
+// Unplug makes the daemon report no device connected.
+func (s *Server) Unplug(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.unplugged = on
+}
+
+// Mute makes the daemon push no device state on connection.
+func (s *Server) Mute(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mute = on
+}
+
+// Refuse makes the user refuse every prompt: reads fail like a missing node
+// and writes fail, as on the real device.
+func (s *Server) Refuse(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refuse = on
+}
+
+// NoExists makes the daemon ignore data_node_exists, like Moolticute
+// versions that predate it.
+func (s *Server) NoExists(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.noExists = on
+}
+
+// UnplugOnRequest makes the device disconnect instead of answering
+// get_data_node and set_data_node.
+func (s *Server) UnplugOnRequest(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.unplugOnReq = on
+}
+
 // Received returns the node_data of every set_data_node received, in order.
 func (s *Server) Received() []string {
 	s.mu.Lock()
@@ -127,6 +209,18 @@ func StatusChanged(status string) string {
 // MPDisconnected is a raw mp_disconnected message.
 func MPDisconnected() string { return `{"msg":"mp_disconnected"}` }
 
+// MemoryMgmtChanged is a raw memorymgmt_changed message.
+func MemoryMgmtChanged(on bool) string {
+	return fmt.Sprintf(`{"msg":"memorymgmt_changed","data":%t}`, on)
+}
+
+// Messages of a failed read on the real device: a missing node and a
+// refused prompt give the same one.
+const (
+	ReadFailed  = "failed to select context on device"
+	WriteFailed = "writing data to device failed"
+)
+
 func quote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
@@ -140,6 +234,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	for _, m := range s.greeting() {
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(m)); err != nil {
+			return
+		}
+	}
 	for {
 		_, raw, err := conn.ReadMessage()
 		if err != nil {
@@ -161,6 +260,23 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) greeting() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.mute {
+		return nil
+	}
+	out := []string{`{"msg":"version_changed","data":{"hw_version":` + quote(s.hw) + `,"main_mcu_version":"1"}}`}
+	if s.unplugged {
+		return append(out, MPDisconnected())
+	}
+	out = append(out, `{"msg":"mp_connected"}`, StatusChanged(s.status))
+	if s.noMemMgmt {
+		return out
+	}
+	return append(out, MemoryMgmtChanged(s.memoryMode))
+}
+
 func (s *Server) answer(msg, clientID string, in map[string]interface{}) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -179,28 +295,47 @@ func (s *Server) answer(msg, clientID string, in map[string]interface{}) []strin
 		b, _ := json.Marshal(map[string]interface{}{"msg": msg, "client_id": clientID, "data": data})
 		return append(out, string(b))
 	}
+	// Like sendFailedJson, which leaves out an empty error_message.
 	failed := func(errMsg string) []string {
-		return reply(map[string]interface{}{"failed": true, "error_message": errMsg})
+		data := map[string]interface{}{"failed": true}
+		if errMsg != "" {
+			data["error_message"] = errMsg
+		}
+		return reply(data)
+	}
+	if msg == "set_data_node" {
+		s.received = append(s.received, nodeData)
 	}
 	if s.failWith != nil {
 		return failed(*s.failWith)
+	}
+	if s.unplugOnReq && (msg == "get_data_node" || msg == "set_data_node") {
+		return append(out, MPDisconnected())
 	}
 
 	switch msg {
 	case "get_data_node":
 		d, ok := s.nodes[service]
-		if !ok {
-			return failed("Failed to read data node")
+		if !ok || s.refuse {
+			return failed(ReadFailed)
 		}
 		return reply(map[string]interface{}{"service": service, "node_data": d})
+	case "data_node_exists":
+		if s.noExists {
+			return out
+		}
+		_, ok := s.nodes[service]
+		return reply(map[string]interface{}{"service": service, "exists": ok})
 	case "set_data_node":
-		s.received = append(s.received, nodeData)
 		dec, _ := base64.StdEncoding.DecodeString(nodeData)
 		if len(dec) == 0 {
 			return failed("node_data is empty")
 		}
 		if len(dec) > maxSSHSize {
 			return failed("data is too big to be stored in device")
+		}
+		if s.refuse {
+			return failed(WriteFailed)
 		}
 		s.nodes[service] = nodeData
 		return reply(map[string]interface{}{"service": service, "is_file": true})
