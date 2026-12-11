@@ -43,7 +43,8 @@ func EncodeNode(blobs [][]byte) (string, error) {
 		return "", fmt.Errorf("encode node gob: %w", err)
 	}
 	if buf.Len() > MaxNodeSize {
-		return "", fmt.Errorf("keys too large for the device: %d bytes, maximum is %d", buf.Len(), MaxNodeSize)
+		return "", fmt.Errorf("keys too large for the device: %d keys take %d bytes, maximum is %d "+
+			"(a post-quantum key takes about 1.5 KiB); remove keys first", len(blobs), buf.Len(), MaxNodeSize)
 	}
 	return base64.StdEncoding.EncodeToString(buf.Bytes()), nil
 }

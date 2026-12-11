@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"crypto/dsa" //nolint:staticcheck // keys already stored on devices may be DSA
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -70,6 +71,24 @@ type ecdsaCertMsg struct {
 	Type        string `sshtype:"17|25"`
 	CertBytes   []byte
 	D           *big.Int
+	Comments    string
+	Constraints []byte `ssh:"rest"`
+}
+
+// Composite keys use the layout of x/crypto ssh/agent and OpenSSH 10: the
+// private part is the ML-DSA seed followed by the Ed25519 seed.
+type compositeKeyMsg struct {
+	Type        string `sshtype:"17|25"`
+	Pub         []byte
+	Priv        []byte
+	Comments    string
+	Constraints []byte `ssh:"rest"`
+}
+
+type compositeCertMsg struct {
+	Type        string `sshtype:"17|25"`
+	CertBytes   []byte
+	Priv        []byte
 	Comments    string
 	Constraints []byte `ssh:"rest"`
 }
@@ -214,6 +233,43 @@ func parseBlob(typ string, raw []byte) (*agent.AddedKey, error) {
 			return nil, err
 		}
 		return &agent.AddedKey{PrivateKey: priv, Certificate: cert, Comment: k.Comments}, nil
+	case ssh.KeyAlgoMLDSA44Ed25519:
+		var k compositeKeyMsg
+		if err := ssh.Unmarshal(raw, &k); err != nil {
+			return nil, err
+		}
+		priv, err := ssh.NewCompositePrivateKey(k.Type, k.Priv)
+		if err != nil {
+			return nil, err
+		}
+		pub, err := compositePublicKey(priv)
+		if err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(pub, k.Pub) {
+			return nil, errors.New("composite public key does not match the private key")
+		}
+		return &agent.AddedKey{PrivateKey: priv, Comment: k.Comments}, nil
+	case ssh.CertAlgoMLDSA44Ed25519:
+		var k compositeCertMsg
+		if err := ssh.Unmarshal(raw, &k); err != nil {
+			return nil, err
+		}
+		cert, err := parseCert(k.CertBytes)
+		if err != nil {
+			return nil, err
+		}
+		if cert.Type() != k.Type {
+			return nil, errors.New("certificate type does not match the key type")
+		}
+		priv, err := ssh.NewCompositePrivateKey(cert.Key.Type(), k.Priv)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkCertKey(priv, cert); err != nil {
+			return nil, err
+		}
+		return &agent.AddedKey{PrivateKey: priv, Certificate: cert, Comment: k.Comments}, nil
 	default:
 		return nil, errors.New("unsupported key type")
 	}
@@ -229,6 +285,34 @@ func parseCert(b []byte) (*ssh.Certificate, error) {
 		return nil, errors.New("not a certificate")
 	}
 	return cert, nil
+}
+
+func checkCertKey(priv *ssh.CompositePrivateKey, cert *ssh.Certificate) error {
+	pub, err := ssh.NewPublicKey(priv.Public())
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(pub.Marshal(), cert.Key.Marshal()) {
+		return errors.New("certificate does not match the private key")
+	}
+	return nil
+}
+
+// compositePublicKey returns the key bytes of the public key, without the
+// algorithm name, as carried in the Pub field of compositeKeyMsg.
+func compositePublicKey(k *ssh.CompositePrivateKey) ([]byte, error) {
+	pub, err := ssh.NewPublicKey(k.Public())
+	if err != nil {
+		return nil, err
+	}
+	var w struct {
+		Name     string
+		KeyBytes []byte
+	}
+	if err := ssh.Unmarshal(pub.Marshal(), &w); err != nil {
+		return nil, err
+	}
+	return w.KeyBytes, nil
 }
 
 func newRSA(n, e, d, p, q *big.Int) (*rsa.PrivateKey, error) {
@@ -342,8 +426,41 @@ func MarshalKey(priv any, comment string) ([]byte, error) {
 			return nil, errors.New("nil ed25519 key")
 		}
 		return marshalEd25519(*k, comment)
+	case *ssh.CompositePrivateKey:
+		if k == nil {
+			return nil, errors.New("nil composite key")
+		}
+		pub, err := compositePublicKey(k)
+		if err != nil {
+			return nil, err
+		}
+		return ssh.Marshal(compositeKeyMsg{
+			Type:     k.Algorithm(),
+			Pub:      pub,
+			Priv:     k.Bytes(),
+			Comments: comment,
+		}), nil
 	}
 	return nil, fmt.Errorf("unsupported key type %T", priv)
+}
+
+// MarshalAddedKey is MarshalKey for a key received by the agent. A composite
+// certificate is kept with its key; certificates of the older types are
+// stored as plain keys, as earlier versions did.
+func MarshalAddedKey(k agent.AddedKey) ([]byte, error) {
+	priv, ok := k.PrivateKey.(*ssh.CompositePrivateKey)
+	if !ok || k.Certificate == nil || priv == nil {
+		return MarshalKey(k.PrivateKey, k.Comment)
+	}
+	if err := checkCertKey(priv, k.Certificate); err != nil {
+		return nil, err
+	}
+	return ssh.Marshal(compositeCertMsg{
+		Type:      k.Certificate.Type(),
+		CertBytes: k.Certificate.Marshal(),
+		Priv:      priv.Bytes(),
+		Comments:  k.Comment,
+	}), nil
 }
 
 func marshalEd25519(k ed25519.PrivateKey, comment string) ([]byte, error) {
