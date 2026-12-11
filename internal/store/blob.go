@@ -145,7 +145,7 @@ func parseBlob(typ string, raw []byte) (*agent.AddedKey, error) {
 			return nil, err
 		}
 		return &agent.AddedKey{PrivateKey: priv, Comment: k.Comments}, nil
-	case ssh.InsecureKeyAlgoDSA:
+	case keyAlgoDSA:
 		var k dsaKeyMsg
 		if err := ssh.Unmarshal(raw, &k); err != nil {
 			return nil, err
@@ -394,7 +394,7 @@ func MarshalKey(priv any, comment string) ([]byte, error) {
 		}), nil
 	case *dsa.PrivateKey:
 		return ssh.Marshal(dsaKeyMsg{
-			Type:     ssh.InsecureKeyAlgoDSA,
+			Type:     keyAlgoDSA,
 			P:        k.P,
 			Q:        k.Q,
 			G:        k.G,

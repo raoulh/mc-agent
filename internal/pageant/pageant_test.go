@@ -12,7 +12,7 @@ import (
 )
 
 func frame(msg []byte) []byte {
-	b := binary.BigEndian.AppendUint32(nil, uint32(len(msg)))
+	b := binary.BigEndian.AppendUint32(nil, uint32(len(msg))) //nolint:gosec // test messages are small
 	return append(b, msg...)
 }
 

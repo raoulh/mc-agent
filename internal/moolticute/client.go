@@ -100,7 +100,7 @@ func (c *Client) roundTrip(ctx context.Context, req request) (*msgData, error) {
 	}()
 
 	// The websocket API has no context support: unblock a pending read on cancel.
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 
 	req.ClientID = uuid.NewString()

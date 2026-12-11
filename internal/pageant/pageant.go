@@ -14,9 +14,6 @@ import (
 // ErrAlreadyRunning is returned when another Pageant window exists.
 var ErrAlreadyRunning = errors.New("a Pageant is already running")
 
-// copyDataID tags the WM_COPYDATA messages sent by PuTTY's agent client.
-const copyDataID = 0x804e50ba
-
 type readWriter struct {
 	io.Reader
 	io.Writer
@@ -29,7 +26,7 @@ func serveOne(a agent.Agent, req []byte) ([]byte, error) {
 	if errors.Is(err, io.EOF) && out.Len() > 0 {
 		return out.Bytes(), nil
 	}
-	if err == nil || errors.Is(err, io.EOF) {
+	if errors.Is(err, io.EOF) {
 		err = io.ErrUnexpectedEOF
 	}
 	return nil, err

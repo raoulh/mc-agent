@@ -13,17 +13,19 @@ import (
 	"golang.org/x/crypto/ssh/agent"
 )
 
+const keyAlgoDSA = ssh.InsecureKeyAlgoDSA //nolint:staticcheck // keys already stored on devices may be DSA
+
 // dsaPublicKey stands in for the ssh-dss public key that x/crypto no longer
 // provides; it only serves display and fingerprints.
 type dsaPublicKey struct{ k *dsa.PublicKey }
 
-func (p dsaPublicKey) Type() string { return ssh.InsecureKeyAlgoDSA }
+func (p dsaPublicKey) Type() string { return keyAlgoDSA }
 
 func (p dsaPublicKey) Marshal() []byte {
 	return ssh.Marshal(struct {
 		Name       string
 		P, Q, G, Y *big.Int
-	}{ssh.InsecureKeyAlgoDSA, p.k.P, p.k.Q, p.k.G, p.k.Y})
+	}{keyAlgoDSA, p.k.P, p.k.Q, p.k.G, p.k.Y})
 }
 
 func (p dsaPublicKey) Verify([]byte, *ssh.Signature) error {

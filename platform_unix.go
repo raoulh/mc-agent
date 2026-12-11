@@ -58,6 +58,7 @@ func runAgent(a *mcagent.Agent) error {
 			exe = os.Args[0]
 		}
 		args := append(os.Args[1:], "--no-fork", "--address="+*sockPath)
+		//nolint:gosec // G204: re-executes this binary with its own arguments
 		if err := exec.Command(exe, args...).Start(); err != nil {
 			return fmt.Errorf("cannot start the agent in background: %w", err)
 		}
@@ -78,7 +79,7 @@ func runAgent(a *mcagent.Agent) error {
 		sig := <-sigc
 		fmt.Printf("Caught signal %s: shutting down.\n", sig)
 		// Closing the listener also unlinks the socket.
-		l.Close()
+		_ = l.Close()
 		os.Exit(0)
 	}()
 
@@ -94,7 +95,7 @@ func runAgent(a *mcagent.Agent) error {
 		}
 		go func() {
 			defer c.Close()
-			if err := a.Serve(c); err != nil && !errors.Is(err, io.EOF) {
+			if err := a.Serve(c); !errors.Is(err, io.EOF) {
 				slog.Debug("agent connection closed", "error", err)
 			}
 		}()

@@ -17,6 +17,9 @@ import (
 const (
 	windowName = "Pageant"
 
+	// copyDataID tags the WM_COPYDATA messages sent by PuTTY's agent client.
+	copyDataID = 0x804e50ba
+
 	wmDestroy  = 0x0002
 	wmCopyData = 0x004A
 
@@ -129,8 +132,9 @@ func Run(a agent.Agent) error {
 			slog.Debug("pageant: window closed")
 			return nil
 		}
-		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
-		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+		// Both return message results, not errors.
+		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 	}
 }
 
@@ -167,7 +171,8 @@ func createWindow() error {
 	if hwnd == 0 {
 		return fmt.Errorf("CreateWindowExW: %w", err)
 	}
-	procShowWindow.Call(hwnd, swHide)
+	// ShowWindow returns the previous visibility, not an error.
+	_, _, _ = procShowWindow.Call(hwnd, swHide)
 	return nil
 }
 
@@ -182,7 +187,7 @@ func wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		}
 		return 1
 	case wmDestroy:
-		procPostQuitMessage.Call(0)
+		_, _, _ = procPostQuitMessage.Call(0) // returns nothing
 		return 0
 	}
 	r, _, _ := procDefWindowProcW.Call(hwnd, message, wParam, lParam)
@@ -209,13 +214,21 @@ func handleCopyData(cds *copyDataStruct) error {
 	if h == 0 {
 		return fmt.Errorf("OpenFileMappingW: %w", err)
 	}
-	defer windows.CloseHandle(windows.Handle(h))
+	defer func() {
+		if err := windows.CloseHandle(windows.Handle(h)); err != nil {
+			slog.Debug("pageant: CloseHandle", "error", err)
+		}
+	}()
 
 	addr, err := windows.MapViewOfFile(windows.Handle(h), windows.FILE_MAP_WRITE, 0, 0, 0)
 	if err != nil {
 		return fmt.Errorf("MapViewOfFile: %w", err)
 	}
-	defer windows.UnmapViewOfFile(addr)
+	defer func() {
+		if err := windows.UnmapViewOfFile(addr); err != nil {
+			slog.Debug("pageant: UnmapViewOfFile", "error", err)
+		}
+	}()
 
 	n := binary.BigEndian.Uint32(unsafe.Slice((*byte)(ptr(addr)), 4))
 	req := append([]byte(nil), unsafe.Slice((*byte)(ptr(addr)), int(n)+4)...)
