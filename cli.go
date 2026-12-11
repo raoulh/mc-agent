@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"encoding/pem"
@@ -13,8 +14,10 @@ import (
 	"strings"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/term"
 
 	"github.com/raoulh/mc-agent/internal/keyfile"
+	"github.com/raoulh/mc-agent/internal/moolticute"
 	"github.com/raoulh/mc-agent/internal/store"
 )
 
@@ -47,6 +50,40 @@ func (c errorCollector) Error() string {
 		b.WriteByte('\n')
 	}
 	return b.String()
+}
+
+func (c errorCollector) Unwrap() []error { return c }
+
+// Exit codes of every command; the Moolticute GUI and scripts rely on them.
+const (
+	exitOK          = 0
+	exitError       = 1
+	exitUsage       = 2
+	exitUnreachable = 3
+	exitNotReady    = 4
+	exitRefused     = 5
+	exitTimeout     = 6
+)
+
+var errUsage = errors.New("usage")
+
+func exitCode(err error) int {
+	switch {
+	case err == nil:
+		return exitOK
+	case errors.Is(err, errUsage):
+		return exitUsage
+	case errors.Is(err, context.DeadlineExceeded):
+		return exitTimeout
+	case errors.Is(err, moolticute.ErrUnreachable):
+		return exitUnreachable
+	case errors.Is(err, moolticute.ErrNotReady):
+		return exitNotReady
+	// An ambiguous read only reaches here when a write was asked for.
+	case errors.Is(err, moolticute.ErrRefused), errors.Is(err, moolticute.ErrAmbiguous):
+		return exitRefused
+	}
+	return exitError
 }
 
 // keyList holds the device entries; only those with a parsed key are numbered.
@@ -111,12 +148,16 @@ func toJSON(l keyList) ([]jsonKey, error) {
 	return out, nil
 }
 
-// listKeys never fails on an unreadable device: the GUI and the list
-// commands show it as an empty device.
-func listKeys(node store.Node) ([]jsonKey, error) {
+// listKeys shows an ambiguous read as an empty device, with a warning:
+// listing cannot erase anything. Any other failure is an error.
+func listKeys(errOut io.Writer, node store.Node) ([]jsonKey, error) {
 	l, err := loadKeys(node)
+	if errors.Is(err, moolticute.ErrAmbiguous) {
+		fmt.Fprintln(errOut, "Warning: no keys listed,", err)
+		err = nil
+	}
 	if err != nil {
-		slog.Warn("cannot load keys from the device", "error", err)
+		return nil, err
 	}
 	return toJSON(l)
 }
@@ -126,38 +167,49 @@ func marshalJSON(keys []jsonKey) string {
 	return string(j)
 }
 
-func doCliAction(out io.Writer, node store.Node, action string, keyNum int, filenames []string) {
+// doCliAction prints exactly one JSON line on out: the GUI parses it.
+// The GUI cannot confirm a first write, so an ambiguous device is refused.
+func doCliAction(out, errOut io.Writer, node store.Node, action string, keyNum int, filenames []string) error {
 	slog.Debug("CLI action", "action", action)
 	var jsonData string
+	var err error
 
 	switch action {
 	case "list":
-		keys, err := listKeys(node)
-		if err != nil {
+		var keys []jsonKey
+		if keys, err = listKeys(errOut, node); err != nil {
 			jsonData = jsonError(fmt.Sprintf("Failed to list: %v", err))
 		} else {
 			jsonData = marshalJSON(keys)
 		}
 	case "delete":
-		l, err := delKeys(node, keyNum)
-		jsonData = keysOrError(l, err, "Failed to delete key: %v")
+		var l keyList
+		l, err = delKeys(node, keyNum)
+		jsonData, err = keysOrError(l, err, "Failed to delete key: %v")
 	case "add":
-		l, err := addKeys(node, filenames)
-		jsonData = keysOrError(l, err, "Failed to add key:\n%v")
+		var l keyList
+		var warnings []error
+		l, warnings, err = addKeys(errOut, node, filenames, addOpts{})
+		printWarnings(errOut, warnings)
+		jsonData, err = keysOrError(l, err, "Failed to add key:\n%v")
+	default:
+		err = fmt.Errorf("%w: unknown cli action %q", errUsage, action)
+		jsonData = jsonError(err.Error())
 	}
 
 	fmt.Fprintln(out, jsonData)
+	return err
 }
 
-func keysOrError(l keyList, err error, format string) string {
+func keysOrError(l keyList, err error, format string) (string, error) {
 	if err != nil {
-		return jsonError(fmt.Sprintf(format, err))
+		return jsonError(fmt.Sprintf(format, err)), err
 	}
 	keys, err := toJSON(l)
 	if err != nil {
-		return jsonError(fmt.Sprintf("Failed to parse key: %v", err))
+		return jsonError(fmt.Sprintf("Failed to parse key: %v", err)), err
 	}
-	return marshalJSON(keys)
+	return marshalJSON(keys), nil
 }
 
 type listAction int
@@ -168,21 +220,22 @@ const (
 	listPrivKey
 )
 
-func listKeysCommand(out io.Writer, node store.Node, action listAction, keyNum int) {
-	keys, err := listKeys(node)
+func listKeysCommand(out, errOut io.Writer, node store.Node, action listAction, keyNum int) error {
+	keys, err := listKeys(errOut, node)
 	if err != nil {
 		fmt.Fprintln(out, "Error:", err)
-		return
+		return err
 	}
 
 	if keyNum >= len(keys) {
-		fmt.Fprintln(out, "Error:", keyNum, "is out of range. Only", len(keys), "keys available.")
-		return
+		err := fmt.Errorf("%d is out of range. Only %d keys available.", keyNum, len(keys))
+		fmt.Fprintln(out, "Error:", err)
+		return err
 	}
 
 	if len(keys) == 0 {
 		fmt.Fprintln(out, "No keys.")
-		return
+		return nil
 	}
 
 	field := func(k jsonKey) string {
@@ -197,7 +250,7 @@ func listKeysCommand(out io.Writer, node store.Node, action listAction, keyNum i
 
 	if keyNum >= 0 {
 		fmt.Fprintf(out, "%s\n", field(keys[keyNum]))
-		return
+		return nil
 	}
 	for i, k := range keys {
 		if action == listPrivKey {
@@ -206,18 +259,21 @@ func listKeysCommand(out io.Writer, node store.Node, action listAction, keyNum i
 			fmt.Fprintf(out, "[%d]: %s\n", i, field(k))
 		}
 	}
+	return nil
 }
 
-func delKeysCommand(out io.Writer, node store.Node, keyNum int) {
+func delKeysCommand(out io.Writer, node store.Node, keyNum int) error {
 	if _, err := delKeys(node, keyNum); err != nil {
 		fmt.Fprintln(out, "Failed to delete key:", err)
-	} else {
-		fmt.Fprintln(out, "Key deleted successfully")
+		return err
 	}
+	fmt.Fprintln(out, "Key deleted successfully")
+	return nil
 }
 
 // delKeys removes the keyNum-th key, or every key when keyNum is negative,
-// and returns the keys left on the device.
+// and returns the keys left on the device. Erasing every key needs no read:
+// nothing on the device is meant to survive it.
 func delKeys(node store.Node, keyNum int) (keyList, error) {
 	ctx := context.Background()
 	if keyNum < 0 {
@@ -241,12 +297,57 @@ func delKeys(node store.Node, keyNum int) (keyList, error) {
 	return l, nil
 }
 
-func addKeysCommand(out io.Writer, node store.Node, filenames []string) {
-	if _, err := addKeys(node, filenames); err != nil {
+func addKeysCommand(out, errOut io.Writer, node store.Node, filenames []string, opts addOpts) error {
+	_, warnings, err := addKeys(errOut, node, filenames, opts)
+	if err != nil {
 		fmt.Fprintf(out, "Errors collected:\n%s", err)
-	} else {
-		fmt.Fprintln(out, "Key added successfully")
+		return err
 	}
+	printWarnings(errOut, warnings)
+	fmt.Fprintln(out, "Key added successfully")
+	return nil
+}
+
+func printWarnings(w io.Writer, warnings []error) {
+	for _, err := range warnings {
+		fmt.Fprintln(w, "Warning:", err)
+	}
+}
+
+// addOpts decides what to do when Moolticute cannot tell whether the device
+// holds keys: writing then replaces whatever it may hold.
+type addOpts struct {
+	// init: the user states that the device holds no SSH keys yet.
+	init bool
+	// confirm asks the user; nil refuses.
+	confirm func(prompt string) bool
+}
+
+const initPrompt = `Moolticute cannot tell whether the device already holds SSH keys.
+If it does, adding now erases them: only the keys added now would be kept.
+Answer yes only if the device holds no SSH keys yet. Continue? [y/N] `
+
+func (o addOpts) mayInit() bool {
+	return o.init || (o.confirm != nil && o.confirm(initPrompt))
+}
+
+// confirmInit asks on the terminal. Without one there is nobody to answer,
+// which counts as no.
+var confirmInit = func(prompt string) bool {
+	if !term.IsTerminal(int(os.Stdin.Fd())) { //nolint:gosec // file descriptors fit in an int
+		return false
+	}
+	return askYesNo(os.Stdin, os.Stderr, prompt)
+}
+
+func askYesNo(in io.Reader, out io.Writer, prompt string) bool {
+	fmt.Fprint(out, prompt)
+	line, _ := bufio.NewReader(in).ReadString('\n')
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return true
+	}
+	return false
 }
 
 type newKey struct {
@@ -260,9 +361,9 @@ func fingerprint(pub ssh.PublicKey) string {
 	return ssh.FingerprintSHA256(pub)
 }
 
-// addKeys stores the keys of the given files on the device. Any skipped
-// file is reported as an error, even when other keys were stored.
-func addKeys(node store.Node, filenames []string) (keyList, error) {
+// addKeys stores the keys of the given files on the device. A skipped file
+// is a warning when other keys were stored, and part of the error otherwise.
+func addKeys(errOut io.Writer, node store.Node, filenames []string, opts addOpts) (keyList, []error, error) {
 	var errs errorCollector
 	var keys []newKey
 
@@ -297,14 +398,22 @@ func addKeys(node store.Node, filenames []string) (keyList, error) {
 
 	if len(keys) == 0 {
 		errs.collect(errors.New("No keys to add"))
-		return nil, errs
+		return nil, nil, errs
 	}
 
 	// Writing without the current keys would erase them from the device.
 	l, err := loadKeys(node)
+	if errors.Is(err, moolticute.ErrAmbiguous) && opts.mayInit() {
+		l, err = nil, nil
+	}
+	if errors.Is(err, moolticute.ErrAmbiguous) {
+		errs.collect(fmt.Errorf("Failed to load keys from Moolticute: %w\n"+
+			"If the device holds no SSH keys yet, store the first one with: mc-agent add --init <key>", err))
+		return nil, nil, errs
+	}
 	if err != nil {
 		errs.collect(fmt.Errorf("Failed to load keys from Moolticute: %w\n", err))
-		return nil, errs
+		return nil, nil, errs
 	}
 
 	added, postQuantum := false, false
@@ -333,17 +442,16 @@ func addKeys(node store.Node, filenames []string) (keyList, error) {
 
 	if !added {
 		errs.collect(errors.New("Nothing to add. Aborting."))
-		return nil, errs
+		return nil, nil, errs
 	}
 
 	if err := store.Save(context.Background(), node, l); err != nil {
 		errs.collect(fmt.Errorf("Failed to send keys to device, %w", err))
-	} else if postQuantum {
+		return nil, nil, errs
+	}
+	if postQuantum {
 		// stderr: in cli mode stdout is the JSON read by the GUI.
-		fmt.Fprintln(os.Stderr, store.PostQuantumWarning)
+		fmt.Fprintln(errOut, store.PostQuantumWarning)
 	}
-	if len(errs) > 0 {
-		return l, errs
-	}
-	return l, nil
+	return l, errs, nil
 }
