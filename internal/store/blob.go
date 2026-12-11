@@ -287,8 +287,8 @@ func parseCert(b []byte) (*ssh.Certificate, error) {
 	return cert, nil
 }
 
-func checkCertKey(priv *ssh.CompositePrivateKey, cert *ssh.Certificate) error {
-	pub, err := ssh.NewPublicKey(priv.Public())
+func checkCertKey(priv any, cert *ssh.Certificate) error {
+	pub, err := PublicKey(priv)
 	if err != nil {
 		return err
 	}
@@ -444,22 +444,77 @@ func MarshalKey(priv any, comment string) ([]byte, error) {
 	return nil, fmt.Errorf("unsupported key type %T", priv)
 }
 
-// MarshalAddedKey is MarshalKey for a key received by the agent. A composite
-// certificate is kept with its key; certificates of the older types are
-// stored as plain keys, as earlier versions did.
+// MarshalAddedKey is MarshalKey for a key received by the agent. A
+// certificate is stored with its key, in the layout x/crypto ssh/agent sends
+// it, so that the blob can be loaded back as it was added.
 func MarshalAddedKey(k agent.AddedKey) ([]byte, error) {
-	priv, ok := k.PrivateKey.(*ssh.CompositePrivateKey)
-	if !ok || k.Certificate == nil || priv == nil {
+	cert := k.Certificate
+	if cert == nil {
 		return MarshalKey(k.PrivateKey, k.Comment)
 	}
-	if err := checkCertKey(priv, k.Certificate); err != nil {
+	if err := checkCertKey(k.PrivateKey, cert); err != nil {
 		return nil, err
 	}
-	return ssh.Marshal(compositeCertMsg{
-		Type:      k.Certificate.Type(),
-		CertBytes: k.Certificate.Marshal(),
-		Priv:      priv.Bytes(),
-		Comments:  k.Comment,
+	certBytes := cert.Marshal()
+	switch priv := k.PrivateKey.(type) {
+	case *rsa.PrivateKey:
+		if len(priv.Primes) != 2 {
+			return nil, fmt.Errorf("unsupported RSA key with %d primes", len(priv.Primes))
+		}
+		priv.Precompute()
+		return ssh.Marshal(rsaCertMsg{
+			Type:      cert.Type(),
+			CertBytes: certBytes,
+			D:         priv.D,
+			Iqmp:      priv.Precomputed.Qinv,
+			P:         priv.Primes[0],
+			Q:         priv.Primes[1],
+			Comments:  k.Comment,
+		}), nil
+	case *ecdsa.PrivateKey:
+		d, err := priv.Bytes()
+		if err != nil {
+			return nil, err
+		}
+		return ssh.Marshal(ecdsaCertMsg{
+			Type:      cert.Type(),
+			CertBytes: certBytes,
+			D:         new(big.Int).SetBytes(d),
+			Comments:  k.Comment,
+		}), nil
+	case ed25519.PrivateKey:
+		return marshalEd25519Cert(cert, priv, k.Comment)
+	case *ed25519.PrivateKey:
+		if priv == nil {
+			return nil, errors.New("nil ed25519 key")
+		}
+		return marshalEd25519Cert(cert, *priv, k.Comment)
+	case *ssh.CompositePrivateKey:
+		if priv == nil {
+			return nil, errors.New("nil composite key")
+		}
+		return ssh.Marshal(compositeCertMsg{
+			Type:      cert.Type(),
+			CertBytes: certBytes,
+			Priv:      priv.Bytes(),
+			Comments:  k.Comment,
+		}), nil
+	}
+	// DSA certificates cannot be read back, so dropping the certificate
+	// silently would hide that the key is stored without it.
+	return nil, fmt.Errorf("certificates are not supported for %T keys", k.PrivateKey)
+}
+
+func marshalEd25519Cert(cert *ssh.Certificate, k ed25519.PrivateKey, comment string) ([]byte, error) {
+	if len(k) != ed25519.PrivateKeySize {
+		return nil, fmt.Errorf("ed25519 private key is %d bytes, want %d", len(k), ed25519.PrivateKeySize)
+	}
+	return ssh.Marshal(ed25519CertMsg{
+		Type:      cert.Type(),
+		CertBytes: cert.Marshal(),
+		Pub:       []byte(k[32:]),
+		Priv:      []byte(k),
+		Comments:  comment,
 	}), nil
 }
 

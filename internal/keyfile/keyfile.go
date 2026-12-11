@@ -32,7 +32,15 @@ type dsaKeyFormat struct {
 
 // Parse decodes a private key file. The comment comes from the OpenSSH
 // container, or from pubData (the matching .pub file, may be nil) otherwise.
+// A passphrase-protected key is decrypted with a passphrase read from the
+// terminal.
 func Parse(data, pubData []byte) (priv any, comment string, err error) {
+	return ParseWith("", data, pubData, terminalAsk)
+}
+
+// ParseWith is Parse with the passphrase source given. name only labels the
+// prompt; an empty name falls back to the comment of pubData.
+func ParseWith(name string, data, pubData []byte, ask AskFunc) (priv any, comment string, err error) {
 	block, _ := pem.Decode(data)
 	if block != nil && block.Type == "OPENSSH PRIVATE KEY" {
 		// x/crypto only says "unhandled key type" for these.
@@ -40,14 +48,28 @@ func Parse(data, pubData []byte) (priv any, comment string, err error) {
 			return nil, "", fmt.Errorf("%s: %w", typ, store.ErrSecurityKey)
 		}
 	}
+	label := name
+	if label == "" {
+		if label = pubComment(pubData); label == "" {
+			label = "key"
+		}
+	}
 	if block != nil && block.Type == "DSA PRIVATE KEY" {
-		priv, err = parseDSA(block.Bytes)
+		priv, err = parseDSAPEM(block, label, ask)
 	} else {
 		priv, err = ssh.ParseRawPrivateKey(data)
+		var missing *ssh.PassphraseMissingError
+		if errors.As(err, &missing) {
+			priv, err = withPassphrase(label, ask, func(pass []byte) (any, error) {
+				return ssh.ParseRawPrivateKeyWithPassphrase(data, pass)
+			})
+		}
 	}
 	if err != nil {
 		return nil, "", err
 	}
+	// The comment of an encrypted container is itself encrypted: only the
+	// .pub file can give it.
 	if block != nil && block.Type == "OPENSSH PRIVATE KEY" {
 		comment = opensshComment(block.Bytes)
 	}
@@ -59,12 +81,39 @@ func Parse(data, pubData []byte) (priv any, comment string, err error) {
 
 // Load reads path and, for the comment, path+".pub" when it exists.
 func Load(path string) (priv any, comment string, err error) {
+	return LoadWith(path, terminalAsk)
+}
+
+// LoadWith is Load with the passphrase source given.
+func LoadWith(path string, ask AskFunc) (priv any, comment string, err error) {
 	data, err := os.ReadFile(path) //nolint:gosec // the user names the key file to import
 	if err != nil {
 		return nil, "", err
 	}
 	pubData, _ := os.ReadFile(path + ".pub") //nolint:gosec // same file, .pub suffix
-	return Parse(data, pubData)
+	return ParseWith(path, data, pubData, ask)
+}
+
+func parseDSAPEM(block *pem.Block, label string, ask AskFunc) (*dsa.PrivateKey, error) {
+	if !x509.IsEncryptedPEMBlock(block) { //nolint:staticcheck // the legacy PEM encryption is what old DSA key files use
+		return parseDSA(block.Bytes)
+	}
+	k, err := withPassphrase(label, ask, func(pass []byte) (any, error) {
+		der, err := x509.DecryptPEMBlock(block, pass) //nolint:staticcheck // same legacy PEM encryption
+		if err != nil {
+			return nil, err
+		}
+		k, err := parseDSA(der)
+		if err != nil {
+			// DecryptPEMBlock cannot always tell a wrong passphrase from noise.
+			return nil, x509.IncorrectPasswordError
+		}
+		return k, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return k.(*dsa.PrivateKey), nil
 }
 
 func parseDSA(der []byte) (*dsa.PrivateKey, error) {
